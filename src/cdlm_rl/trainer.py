@@ -389,7 +389,9 @@ class CDLMTrainer:
         self.torch_gen.manual_seed(cfg.train.seed)
 
         self.start_step = 0
+        self.active_steps = 0
         self.best_pass_at_1 = -1.0
+        self.best_full_pass_at_1 = -1.0
         self.cum_rollout_tokens = 0
         self.cum_rollout_blocks = 0
         self.cum_rollout_nfe = 0
@@ -398,7 +400,9 @@ class CDLMTrainer:
     def resume(self, ckpt_path: Path) -> None:
         meta = load_lora_checkpoint(ckpt_path, self.adapter.model, critic=self.critic)
         self.start_step = int(meta.get("step", 0))
+        self.active_steps = int(meta.get("active_steps", 0))
         self.best_pass_at_1 = float(meta.get("best_pass_at_1", -1.0))
+        self.best_full_pass_at_1 = float(meta.get("best_full_pass_at_1", -1.0))
         self.cum_rollout_tokens = int(meta.get("cum_rollout_tokens", 0))
         self.cum_rollout_blocks = int(meta.get("cum_rollout_blocks", 0))
         self.cum_rollout_nfe = int(meta.get("cum_rollout_nfe", 0))
@@ -431,15 +435,29 @@ class CDLMTrainer:
         )
         if step == 0 and per_id_capture:
             self.step0_per_id = per_id_capture
-        if metrics["pass_at_1"] >= self.best_pass_at_1:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        should_save_best = False
+        if mode == "full":
+            if metrics["pass_at_1"] >= self.best_full_pass_at_1:
+                self.best_full_pass_at_1 = metrics["pass_at_1"]
+                self.best_pass_at_1 = metrics["pass_at_1"]
+                should_save_best = True
+        elif self.best_full_pass_at_1 < 0.0 and metrics["pass_at_1"] >= self.best_pass_at_1:
             self.best_pass_at_1 = metrics["pass_at_1"]
+            should_save_best = True
+
+        if should_save_best:
             save_lora_checkpoint(
                 self.output_dir / "best_adapter.pt",
                 self.adapter.model,
                 critic=self.critic,
                 metadata={
                     "step": step,
+                    "active_steps": self.active_steps,
                     "best_pass_at_1": self.best_pass_at_1,
+                    "best_full_pass_at_1": self.best_full_pass_at_1,
                     "cum_rollout_tokens": self.cum_rollout_tokens,
                     "cum_rollout_blocks": self.cum_rollout_blocks,
                     "cum_rollout_nfe": self.cum_rollout_nfe,
@@ -667,10 +685,13 @@ class CDLMTrainer:
 
         last_eval_metrics: Optional[Dict[str, Any]] = None
         if self.cfg.eval.run_initial_eval and self.start_step == 0:
+            init_mode = str(self.cfg.eval.initial_eval_mode or "fast")
             last_eval_metrics = self._run_eval_and_save_best(
-                step=0, wall_time_sec=0.0, mode="fast"
+                step=0, wall_time_sec=0.0, mode=init_mode
             )
-            print(f"[{self.cfg.name}] Step 0 fast eval: pass@1={last_eval_metrics['pass_at_1']:.4f}")
+            print(
+                f"[{self.cfg.name}] Step 0 {init_mode} eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
+            )
 
         last_completed_step = self.start_step
         stop_paths = [
@@ -695,6 +716,8 @@ class CDLMTrainer:
             self.cum_rollout_nfe += stats.rollout_nfe
 
             opt_metrics = self._optimize_step(samples)
+            if samples:
+                self.active_steps += 1
 
             step_time = time.time() - step_start
             wall_time = time.time() - wall_start
@@ -707,6 +730,7 @@ class CDLMTrainer:
 
             row = {
                 "step": step,
+                "active_steps": self.active_steps,
                 "wall_time_sec": round(wall_time, 2),
                 "wall_time_hours": round(wall_time / 3600.0, 4),
                 "mean_reward": round(mean_reward, 4),
@@ -782,7 +806,9 @@ class CDLMTrainer:
                     critic=self.critic,
                     metadata={
                         "step": step,
+                        "active_steps": self.active_steps,
                         "best_pass_at_1": self.best_pass_at_1,
+                        "best_full_pass_at_1": self.best_full_pass_at_1,
                         "cum_rollout_tokens": self.cum_rollout_tokens,
                         "cum_rollout_blocks": self.cum_rollout_blocks,
                         "cum_rollout_nfe": self.cum_rollout_nfe,
@@ -817,7 +843,9 @@ class CDLMTrainer:
             critic=self.critic,
             metadata={
                 "step": last_completed_step,
+                "active_steps": self.active_steps,
                 "best_pass_at_1": self.best_pass_at_1,
+                "best_full_pass_at_1": self.best_full_pass_at_1,
                 "cum_rollout_tokens": self.cum_rollout_tokens,
                 "cum_rollout_blocks": self.cum_rollout_blocks,
                 "cum_rollout_nfe": self.cum_rollout_nfe,

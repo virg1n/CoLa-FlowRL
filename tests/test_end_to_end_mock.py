@@ -665,3 +665,125 @@ def test_branch_grading_sees_full_prefix_plus_suffix_and_fp32_cache():
     assert decoded_lengths[2] >= 9 and decoded_lengths[3] >= 9
     # Verify cached step records use float32 precision (not bf16).
     assert samples and samples[0].step_records[0].z.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    "v2_cfg_name",
+    [
+        "v2_exp0_seq_nft_kl.yaml",
+        "v2_exp1_block_nft_kl.yaml",
+        "v2_exp2_block_awr_kl.yaml",
+        "v2_exp3_block_nft_nokl.yaml",
+    ],
+)
+def test_v2_configs_load_cleanly(v2_cfg_name: str):
+    cfg = load_config(ROOT / "configs" / v2_cfg_name)
+    assert cfg.data.dataset == "math_l45"
+    assert cfg.eval.initial_eval_mode == "full"
+    assert cfg.train.prompts_per_step == 4
+    if "awr" in v2_cfg_name:
+        assert cfg.loss.objective == "awr"
+        assert cfg.train.lr == pytest.approx(2.5e-5)
+    else:
+        assert cfg.loss.objective == "diffusion_nft"
+        assert cfg.train.lr == pytest.approx(8.0e-5)
+
+
+def test_math_l45_initial_full_eval_active_steps_and_compare(tmp_path: Path):
+    import json
+    from compare_runs import format_table, summarize_runs
+
+    ebg_dir = tmp_path / "ebg_data"
+    ebg_dir.mkdir()
+    (ebg_dir / "math_train12k.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"uid": "train/l3", "question": "q3", "gold": "3", "level": 3}),
+                json.dumps({"uid": "train/l4", "question": "q4", "gold": "4", "level": 4}),
+                json.dumps({"uid": "train/l5", "question": "q5", "gold": "5", "level": 5}),
+                json.dumps({"uid": "train/dev4", "question": "qd", "gold": "4", "level": 4}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ebg_dir / "math500.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"uid": "test/1", "question": "qe1", "gold": "42", "level": 4}),
+                json.dumps({"uid": "test/2", "question": "qe2", "gold": "42", "level": 5}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ebg_dir / "dev_ids.json").write_text(json.dumps({"ids": ["train/dev4"]}), encoding="utf-8")
+
+    tr, ev = load_datasets(DataConfig(dataset="math_l45", ebg_data_dir=str(ebg_dir)))
+    assert {x.prompt_id for x in tr} == {"train/l4", "train/l5"}
+
+    cfg = load_config(ROOT / "configs" / "v2_exp1_block_nft_kl.yaml")
+    cfg.model.device = "cpu"
+    cfg.model.dtype = "float32"
+    cfg.lora.r = 4
+    cfg.lora.alpha = 8.0
+    cfg.rollout.max_new_tokens = 16
+    cfg.rollout.block_length = 8
+    cfg.rollout.steps = 2
+    cfg.rollout.guidance_scale = 1.0
+    cfg.branching.root_group_size = 2
+    cfg.branching.branch_width = 2
+    cfg.branching.skip_zero_variance = False
+    cfg.loss.num_train_timesteps_per_block = 2
+    cfg.train.total_steps = 2
+    cfg.train.prompts_per_step = 1
+    cfg.eval.initial_eval_mode = "full"
+    cfg.eval.fast_eval_every_steps = 1
+    cfg.eval.fast_eval_num_samples = 1
+    cfg.eval.full_eval_num_samples = 2
+    cfg.eval.eval_batch_size = 2
+    cfg.storage.output_dir = str(tmp_path / "runs" / "v2_exp1_block_nft_kl")
+    cfg.storage.runs_root_dir = str(tmp_path / "runs")
+
+    adapter = _build_tiny_adapter(stream_gated=True)
+    trainer = CDLMTrainer(cfg=cfg, adapter=adapter, train_items=tr, eval_items=ev)
+    trainer.train()
+
+    run_dir = Path(cfg.storage.output_dir)
+    ev_rows = [json.loads(line) for line in (run_dir / "eval_metrics.jsonl").read_text().splitlines() if line.strip()]
+    tr_rows = [json.loads(line) for line in (run_dir / "train_metrics.jsonl").read_text().splitlines() if line.strip()]
+    assert ev_rows[0]["step"] == 0 and ev_rows[0]["mode"] == "full"
+    assert "delta_vs_step0" in ev_rows[1]
+    assert tr_rows[-1]["active_steps"] >= 1
+
+    # Confirm fast eval cannot overwrite best_adapter.pt once a full eval has already run.
+    trainer.best_full_pass_at_1 = 0.5
+    trainer.best_pass_at_1 = 0.5
+    best_meta_before = torch.load(run_dir / "best_adapter.pt", map_location="cpu", weights_only=False)["metadata"]
+    # Simulate a fast eval with higher pass_at_1 via monkeypatch on evaluate_model
+    import cdlm_rl.trainer as trainer_mod
+    orig_eval = trainer_mod.evaluate_model
+    try:
+        trainer_mod.evaluate_model = lambda **kw: {"step": 99, "mode": kw["mode"], "pass_at_1": 1.0}
+        trainer._run_eval_and_save_best(step=99, wall_time_sec=10.0, mode="fast")
+        best_meta_after_fast = torch.load(run_dir / "best_adapter.pt", map_location="cpu", weights_only=False)["metadata"]
+        assert best_meta_after_fast["step"] == best_meta_before["step"]
+    finally:
+        trainer_mod.evaluate_model = orig_eval
+
+    # Verify compare_runs handles both v2 and legacy v1 rows
+    v1_dir = tmp_path / "runs" / "exp0_seq_nft_kl"
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "train_metrics.jsonl").write_text(
+        json.dumps({"step": 10, "wall_time_hours": 0.2, "num_train_blocks": 12, "loss_cat_kl": 0.01, "cum_rollout_tokens": 500}) + "\n"
+        + json.dumps({"step": 11, "wall_time_hours": 0.22, "num_train_blocks": 0, "loss_cat_kl": 0.0, "cum_rollout_tokens": 600}) + "\n"
+    )
+    (v1_dir / "eval_metrics.jsonl").write_text(json.dumps({"step": 0, "mode": "fast", "pass_at_1": 0.625}) + "\n")
+
+    rows = summarize_runs(Path(cfg.storage.runs_root_dir))
+    assert len(rows) == 2
+    v1_row = next(r for r in rows if r["run"] == "exp0_seq_nft_kl")
+    assert v1_row["act_steps"] == 1
+    assert v1_row["act_kl"] == pytest.approx(0.01)
+    table = format_table(rows)
+    assert "ActKL" in table and "Full@1" in table

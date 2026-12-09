@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch the v2 4-GPU parallel ablation suite (MATH L4-L5, prompts_per_step=4, lr=8e-5 for NFT,
+# Step-0 full 128-problem baseline eval).
+#
+# Usage:
+#   bash scripts/launch_4gpu_v2.sh --smoke
+#   bash scripts/launch_4gpu_v2.sh --status
+#   bash scripts/launch_4gpu_v2.sh [--bg] [/path/to/Nemotron-Labs-Sigma-3B-instruct]
+#   touch runs/STOP
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+export RUNS_DIR="${RUNS_DIR:-$PWD/runs}"
+export PYTHONUNBUFFERED=1
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TOKENIZERS_PARALLELISM=false
+export HF_HOME="${HF_HOME:-$PWD/.cache/hf}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+mkdir -p "${RUNS_DIR}/logs"
+
+BG_MODE=""
+ARG_MODEL=""
+SMOKE_MODE=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --status|status|report)
+      python3 scripts/compare_runs.py --runs_dir "${RUNS_DIR}"
+      exit 0
+      ;;
+    --smoke)
+      SMOKE_MODE=1
+      ;;
+    --bg)
+      BG_MODE=1
+      ;;
+    *)
+      ARG_MODEL="$arg"
+      ;;
+  esac
+done
+
+if [[ -n "${PYTHON:-}" ]]; then
+  candidates=("$PYTHON")
+else
+  candidates=(
+    "../dlm24/.venv/bin/python"
+    "../../dlm24/.venv/bin/python"
+    ".venv/bin/python"
+    "python3"
+    "python"
+  )
+  if [[ -n "${VIRTUAL_ENV:-}" ]]; then candidates+=("$VIRTUAL_ENV/bin/python"); fi
+  if [[ -n "${CONDA_PREFIX:-}" ]]; then candidates+=("$CONDA_PREFIX/bin/python"); fi
+  if command -v conda >/dev/null 2>&1; then
+    conda_base=$(conda info --base 2>/dev/null || true)
+    if [[ -n "$conda_base" ]]; then candidates+=("$conda_base"/envs/*/bin/python); fi
+  fi
+fi
+
+SELECTED_PY=""
+declare -A checked=()
+for candidate in "${candidates[@]}"; do
+  py=$(command -v -- "$candidate" 2>/dev/null || true)
+  if [[ -z "$py" || ! -x "$py" || -n "${checked[$py]:-}" ]]; then continue; fi
+  checked[$py]=1
+  if "$py" -c 'import sys, torch, transformers, safetensors
+assert torch.cuda.is_available(), "CUDA unavailable"' 2>/dev/null; then
+    SELECTED_PY="$py"
+    break
+  fi
+done
+
+if [[ -z "$SELECTED_PY" ]]; then
+  echo "[launch_4gpu_v2] ERROR: No Python interpreter with CUDA + transformers + safetensors found." >&2
+  exit 1
+fi
+echo "[launch_4gpu_v2] python: ${SELECTED_PY}"
+
+MODEL_PATH="${ARG_MODEL:-${MODEL_PATH:-}}"
+if [[ -z "${MODEL_PATH}" ]]; then
+  for mp in \
+    "../dlm24/models/nvidia--Nemotron-Labs-Sigma-3B-instruct" \
+    "../../dlm24/models/nvidia--Nemotron-Labs-Sigma-3B-instruct" \
+    "nvidia/Nemotron-Labs-Sigma-3B-instruct"
+  do
+    if [[ -d "$mp" ]]; then
+      MODEL_PATH="$mp"
+      break
+    fi
+  done
+  MODEL_PATH="${MODEL_PATH:-nvidia/Nemotron-Labs-Sigma-3B-instruct}"
+fi
+echo "[launch_4gpu_v2] model:  ${MODEL_PATH}"
+
+if [[ -n "${SMOKE_MODE}" ]]; then
+  "${SELECTED_PY}" -u scripts/smoke_test.py --model_path "${MODEL_PATH}"
+  exit 0
+fi
+
+exec 9>"${RUNS_DIR}/cola_flowrl_v2.lock"
+flock -n 9 || { echo "[launch_4gpu_v2] Active v2 run already holds ${RUNS_DIR}/cola_flowrl_v2.lock"; exit 1; }
+rm -f "${RUNS_DIR}/STOP"
+
+CONFIGS=(
+  "configs/v2_exp0_seq_nft_kl.yaml"
+  "configs/v2_exp1_block_nft_kl.yaml"
+  "configs/v2_exp2_block_awr_kl.yaml"
+  "configs/v2_exp3_block_nft_nokl.yaml"
+)
+
+PIDS=()
+cleanup() {
+  echo "Stopping launched v2 experiments..."
+  for pid in "${PIDS[@]:-}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
+if [[ -z "${BG_MODE}" ]]; then
+  trap cleanup INT TERM
+fi
+
+for gpu_id in 0 1 2 3; do
+  cfg="${CONFIGS[$gpu_id]}"
+  exp_name="$(basename "${cfg}" .yaml)"
+  log_file="${RUNS_DIR}/logs/${exp_name}_gpu${gpu_id}.log"
+
+  echo "[GPU ${gpu_id}] Starting ${exp_name} -> ${log_file}"
+  CUDA_VISIBLE_DEVICES="${gpu_id}" nohup "${SELECTED_PY}" -u scripts/train.py \
+    --config "${cfg}" \
+    --model_path "${MODEL_PATH}" \
+    > "${log_file}" 2>&1 &
+
+  pid=$!
+  PIDS+=("${pid}")
+  echo "${pid}" > "${RUNS_DIR}/logs/${exp_name}.pid"
+
+  if [[ "${gpu_id}" -lt 3 ]]; then
+    sleep 15
+  fi
+done
+
+echo "All 4 v2 experiments launched: PIDs=${PIDS[*]}"
+echo "Monitor progress with: bash scripts/launch_4gpu_v2.sh --status"
+echo "Graceful stop:         touch runs/STOP"
+
+if [[ -n "${BG_MODE}" ]]; then
+  exit 0
+fi
+
+wait

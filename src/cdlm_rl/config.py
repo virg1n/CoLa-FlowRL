@@ -108,7 +108,7 @@ class CriticConfig:
 
 @dataclass
 class DataConfig:
-    dataset: str = "math_l35"  # "math_l35", "gsm8k", "math", "mbpp", or "jsonl"
+    dataset: str = "math_l35"  # "math_l45", "math_l35", "gsm8k", "math", "mbpp", or "jsonl"
     cache_dir: str = "data"
     ebg_data_dir: Optional[str] = None
     train_path: Optional[str] = None
@@ -137,6 +137,7 @@ class TrainConfig:
 @dataclass
 class EvalConfig:
     run_initial_eval: bool = True
+    initial_eval_mode: str = "fast"  # "fast" or "full"
     fast_eval_every_steps: int = 50
     fast_eval_num_samples: int = 32
     full_eval_every_hours: float = 3.0

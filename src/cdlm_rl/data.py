@@ -103,7 +103,7 @@ def _try_load_ebg_local(
             tr_p, ev_p = d / "gsm8k_train.jsonl", d / "gsm8k_test.jsonl"
             if tr_p.is_file() and ev_p.is_file():
                 return _read_jsonl(tr_p), _read_jsonl(ev_p)
-        elif name in ("math", "math_l35"):
+        elif name in ("math", "math_l35", "math_l45"):
             tr_p, ev_p = d / "math_train12k.jsonl", d / "math500.jsonl"
             dev_p = d / "dev_ids.json"
             if tr_p.is_file() and ev_p.is_file():
@@ -113,19 +113,20 @@ def _try_load_ebg_local(
                 if dev_p.is_file():
                     with dev_p.open("r", encoding="utf-8") as f:
                         dev_uids = set(json.load(f).get("ids", []))
-                if name == "math_l35":
+                if name in ("math_l35", "math_l45"):
+                    allowed = (4, 5) if name == "math_l45" else (3, 4, 5)
                     train_rows = [
                         r
                         for r in train_all
                         if str(r.get("uid", "")).startswith("train/")
                         and r.get("uid") not in dev_uids
-                        and r.get("level") in (3, 4, 5)
+                        and r.get("level") in allowed
                     ]
                     if not train_rows:
                         train_rows = [
                             r
                             for r in train_all
-                            if r.get("uid") not in dev_uids and r.get("level") in (3, 4, 5)
+                            if r.get("uid") not in dev_uids and r.get("level") in allowed
                         ]
                 else:
                     train_rows = [r for r in train_all if r.get("uid") not in dev_uids]
@@ -173,7 +174,7 @@ def _load_or_cache_hf_dataset(
                     "task_type": "math",
                 }
             )
-    elif name in ("math", "math_l35"):
+    elif name in ("math", "math_l35", "math_l45"):
         try:
             ds_train = load_dataset("qwedsacf/competition_math", split="train")
         except Exception:
@@ -184,6 +185,8 @@ def _load_or_cache_hf_dataset(
             lvl_raw = str(ex.get("level", ""))
             lvl = int(lvl_raw.split()[-1]) if lvl_raw.split()[-1:] and lvl_raw.split()[-1].isdigit() else None
             if name == "math_l35" and lvl not in (3, 4, 5):
+                continue
+            if name == "math_l45" and lvl not in (4, 5):
                 continue
             ans, _ = extract_predicted_answer(ex["solution"])
             train_rows.append(

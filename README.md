@@ -59,3 +59,9 @@
    ```bash
    touch runs/STOP
    ```
+
+### Запуск v2-экспериментов (MATH L4–L5, `lr=8e-5` для NFT, `prompts_per_step=4`, Step-0 Full@128)
+```bash
+bash scripts/launch_4gpu_v2.sh nvidia/Nemotron-Labs-Sigma-3B-instruct --bg
+bash scripts/launch_4gpu_v2.sh --status
+```
