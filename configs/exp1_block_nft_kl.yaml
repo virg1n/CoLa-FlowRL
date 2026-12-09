@@ -1,0 +1,95 @@
+name: exp1_block_nft_kl
+model:
+  path: ../dlm24/models/nvidia--Nemotron-Labs-Sigma-3B-instruct
+  dtype: bfloat16
+  device: cuda
+  enable_thinking: false
+  add_bos: false
+  gradient_checkpointing: false
+  trust_remote_code: true
+
+lora:
+  r: 16
+  alpha: 32.0
+  dropout: 0.0
+  stream_gated: true
+  ema_decay: 0.5
+
+rollout:
+  max_new_tokens: 1024
+  block_length: 32
+  steps: 16
+  sampler: ddim
+  time_schedule: log_snr
+  guidance_scale: 3.0
+  score_temp: 0.5
+  last_step_sampling: argmax
+  eval_last_step_sampling: argmax
+  eval_score_temp: 0.3
+  cache_step_records: true
+
+branching:
+  enabled: true
+  root_group_size: 4
+  num_branch_points: 1
+  branch_width: 4
+  block_discount: 0.95
+  root_loss_weight: 0.5
+  branch_loss_weight: 1.0
+  branch_only_split_block: false
+  uncertainty_metric: entropy
+  min_branch_block_idx: 1
+  max_train_blocks_per_traj: 6
+  advantage_mode: centered
+  skip_zero_variance: true
+
+loss:
+  objective: diffusion_nft
+  beta: 1.0
+  cat_kl_coef: 0.03
+  l2_ref_coef: 0.05
+  time_weight_mode: uniform
+  timestep_mode: hybrid
+  late_timestep_prob: 0.75
+  num_train_timesteps_per_block: 4
+  train_guidance_scale: 1.0
+  format_reward: 0.0
+
+critic:
+  enabled: false
+
+data:
+  dataset: math_l35
+  cache_dir: data
+  seed: 42
+
+train:
+  seed: 42
+  total_steps: 1000
+  prompts_per_step: 2
+  num_epochs: 1
+  lr: 2.0e-5
+  weight_decay: 0.01
+  warmup_steps: 20
+  lr_scheduler: cosine
+  max_grad_norm: 1.0
+  log_every_steps: 1
+
+eval:
+  run_initial_eval: true
+  fast_eval_every_steps: 50
+  fast_eval_num_samples: 32
+  full_eval_every_hours: 3.0
+  full_eval_every_steps: 0
+  full_eval_num_samples: 128
+  eval_batch_size: 8
+  eval_seed: 1234
+  max_saved_sample_files: 3
+  num_logged_samples: 10
+
+storage:
+  output_dir: runs/exp1_block_nft_kl
+  save_every_steps: 100
+  max_checkpoints_to_keep: 3
+  max_total_runs_gb: 9.0
+  runs_root_dir: runs

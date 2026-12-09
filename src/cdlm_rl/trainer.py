@@ -1,0 +1,835 @@
+"""Main RL training loop for Block-Level Continuous Diffusion RL on Sigma."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+import math
+from pathlib import Path
+import random
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from .config import ExperimentConfig
+from .critic import ContextualBlockCritic
+from .data import PromptItem, encode_prompt_ids, load_datasets, make_verifier_fn
+from .evaluator import evaluate_model
+from .lora import (
+    count_parameters,
+    load_lora_checkpoint,
+    lora_parameters,
+    save_lora_checkpoint,
+    sync_old_adapter,
+)
+from .losses import (
+    compute_awr_loss,
+    compute_categorical_kl,
+    compute_diffusion_nft_loss,
+    compute_l2_anchor,
+    compute_time_weight,
+)
+from .rollout import (
+    DenoiseStepRecord,
+    RolloutBatchStats,
+    TrainingBlockSample,
+    generate_branched_group,
+    generate_sequence_group,
+)
+from .sigma_adapter import SigmaAdapter, SigmaKVCache
+
+
+def _directory_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def enforce_disk_budget(
+    runs_root: Path,
+    max_total_gb: float,
+) -> int:
+    """Prune oldest rolling `ckpt_step_*.pt` files across runs if total size exceeds budget."""
+    limit_bytes = int(max_total_gb * (1024 ** 3))
+    cur_bytes = _directory_size_bytes(runs_root)
+    if cur_bytes <= limit_bytes:
+        return 0
+
+    candidates = sorted(
+        runs_root.rglob("ckpt_step_*.pt"),
+        key=lambda p: p.stat().st_mtime,
+    )
+    removed = 0
+    for ckpt in candidates:
+        if cur_bytes <= limit_bytes:
+            break
+        size = ckpt.stat().st_size
+        ckpt.unlink(missing_ok=True)
+        cur_bytes -= size
+        removed += 1
+    return removed
+
+
+def _prune_run_checkpoints(output_dir: Path, max_keep: int) -> None:
+    ckpts = sorted(output_dir.glob("ckpt_step_*.pt"))
+    while len(ckpts) > max_keep:
+        oldest = ckpts.pop(0)
+        oldest.unlink(missing_ok=True)
+
+
+def _build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    warmup_steps: int,
+    mode: str,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(max(1, warmup_steps))
+        if mode == "constant":
+            return 1.0
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(max(progress, 0.0), 1.0)
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _sample_block_timesteps(
+    sample: TrainingBlockSample,
+    adapter: SigmaAdapter,
+    cfg: ExperimentConfig,
+    embedding_matrix: torch.Tensor,
+    gamma_grid: torch.Tensor,
+    rng: random.Random,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select M timesteps (z_m [M, L, D], gamma_m [M], selfcond_m [M, L, D]) for training."""
+    device = adapter.device
+    block_len = int(sample.block_token_ids.numel())
+    ed = int(adapter.config.embed_dim)
+    m_total = max(1, int(cfg.loss.num_train_timesteps_per_block))
+    mode = cfg.loss.timestep_mode
+
+    records = sample.step_records
+    late_prob = float(cfg.loss.late_timestep_prob)
+    traj_recs: List[DenoiseStepRecord] = []
+    if mode in ("trajectory", "hybrid") and records:
+        n_traj = m_total if mode == "trajectory" else max(1, m_total // 2)
+        n_traj = min(n_traj, len(records))
+        split = max(1, len(records) // 4)
+        early_idxs = list(range(0, split))
+        late_idxs = list(range(split, len(records))) or early_idxs
+        chosen: List[int] = []
+        used: set[int] = set()
+        for _ in range(n_traj):
+            pool = late_idxs if (rng.random() < late_prob) else early_idxs
+            avail = [idx for idx in pool if idx not in used] or [
+                idx for idx in range(len(records)) if idx not in used
+            ]
+            pick = rng.choice(avail)
+            used.add(pick)
+            chosen.append(pick)
+        traj_recs = [records[idx] for idx in chosen]
+
+    n_fwd = m_total - len(traj_recs)
+    z_list: List[torch.Tensor] = []
+    g_list: List[float] = []
+    sc_list: List[torch.Tensor] = []
+
+    for rec in traj_recs:
+        z_list.append(rec.z.to(device=device, dtype=torch.float32))
+        g_list.append(float(rec.gamma))
+        if rec.x_selfcond is not None:
+            sc_list.append(rec.x_selfcond.to(device=device, dtype=torch.float32))
+        else:
+            sc_list.append(torch.zeros(block_len, ed, device=device, dtype=torch.float32))
+
+    if n_fwd > 0:
+        x_0 = embedding_matrix[sample.block_token_ids.to(device)]
+        g_min = float(gamma_grid.min().item())
+        g_max = float(gamma_grid.max().item())
+        # gamma runs from noisy g_max down to clean g_min; focus late_prob mass on mid-to-late [g_min, g_split].
+        g_split = g_max - 0.25 * (g_max - g_min)
+        for _ in range(n_fwd):
+            if rng.random() < late_prob:
+                g_val = rng.uniform(g_min, g_split)
+            else:
+                g_val = rng.uniform(g_split, g_max)
+            g_t = torch.tensor(g_val, device=device, dtype=torch.float64)
+            alpha = torch.sigmoid(-g_t).sqrt()
+            sigma = torch.sigmoid(g_t).sqrt()
+            eps = torch.randn(block_len, ed, device=device, dtype=torch.float64)
+            z_t = (alpha * x_0.double() + sigma * eps).float()
+            z_list.append(z_t)
+            g_list.append(g_val)
+            # Zero self-conditioning works identically to None because replaid_selfcond_linear has bias=False.
+            sc_list.append(torch.zeros(block_len, ed, device=device, dtype=torch.float32))
+
+    return (
+        torch.stack(z_list, dim=0),
+        torch.tensor(g_list, device=device, dtype=torch.float64),
+        torch.stack(sc_list, dim=0),
+    )
+
+
+def _compute_block_loss(
+    sample: TrainingBlockSample,
+    adapter: SigmaAdapter,
+    cfg: ExperimentConfig,
+    prefix_cache: SigmaKVCache,
+    prefix_key_valid: torch.Tensor,
+    embedding_matrix: torch.Tensor,
+    gamma_grid: torch.Tensor,
+    rng: random.Random,
+    critic: Optional[ContextualBlockCritic],
+    weight_norm: float,
+    reuse_policy_as_old: bool = False,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Compute scaled loss for one block sample across M selected denoising timesteps."""
+    device = adapter.device
+    block_len = int(sample.block_token_ids.numel())
+    prompt_len = int(sample.prompt_ids.numel())
+    prefix_gen_len = int(sample.prefix_gen_ids.numel())
+
+    z_m, gamma_m, sc_m = _sample_block_timesteps(
+        sample=sample,
+        adapter=adapter,
+        cfg=cfg,
+        embedding_matrix=embedding_matrix,
+        gamma_grid=gamma_grid,
+        rng=rng,
+    )
+    m = z_m.shape[0]
+
+    cache_m = prefix_cache.repeat_interleave(m)
+    key_valid_m = prefix_key_valid.repeat_interleave(m, dim=0)
+    pos_ids_m = (
+        prompt_len
+        + prefix_gen_len
+        + torch.arange(block_len, device=device, dtype=torch.long)
+    ).unsqueeze(0).expand(m, block_len)
+
+    want_hidden = critic is not None
+    policy_out = adapter.denoise_block(
+        z=z_m,
+        gamma_t=gamma_m,
+        cache=cache_m,
+        key_valid=key_valid_m,
+        block_position_ids=pos_ids_m,
+        embedding_matrix=embedding_matrix,
+        x_selfcond=sc_m,
+        guidance_scale=cfg.loss.train_guidance_scale,
+        active_adapter="policy",
+        compute_mean=True,
+        return_hidden=want_hidden,
+    )
+
+    with torch.no_grad():
+        if reuse_policy_as_old:
+            old_cond_mean = policy_out.cond_mean.detach()
+        else:
+            old_out = adapter.denoise_block(
+                z=z_m,
+                gamma_t=gamma_m,
+                cache=cache_m,
+                key_valid=key_valid_m,
+                block_position_ids=pos_ids_m,
+                embedding_matrix=embedding_matrix,
+                x_selfcond=sc_m,
+                guidance_scale=cfg.loss.train_guidance_scale,
+                active_adapter="old",
+                compute_mean=True,
+                return_hidden=False,
+            )
+            old_cond_mean = old_out.cond_mean
+        need_ref = cfg.loss.cat_kl_coef > 0.0 or cfg.loss.l2_ref_coef > 0.0
+        ref_out = (
+            adapter.denoise_block(
+                z=z_m,
+                gamma_t=gamma_m,
+                cache=cache_m,
+                key_valid=key_valid_m,
+                block_position_ids=pos_ids_m,
+                embedding_matrix=embedding_matrix,
+                x_selfcond=sc_m,
+                guidance_scale=cfg.loss.train_guidance_scale,
+                active_adapter=None,
+                compute_mean=True,
+                return_hidden=False,
+            )
+            if need_ref
+            else None
+        )
+
+    x_0 = embedding_matrix[sample.block_token_ids.to(device)].unsqueeze(0).expand(m, -1, -1)
+    mask_m = sample.valid_mask.to(device=device, dtype=torch.float32).unsqueeze(0).expand(m, -1)
+    adv_m = torch.full((m,), float(sample.advantage), device=device, dtype=torch.float32)
+    t_weight = compute_time_weight(gamma_m, mode=cfg.loss.time_weight_mode)
+
+    delta_norm_val = 0.0
+    if cfg.loss.objective == "diffusion_nft":
+        loss_rl, delta_norm = compute_diffusion_nft_loss(
+            x_theta=policy_out.cond_mean,
+            x_old=old_cond_mean,
+            x_0=x_0,
+            advantage=adv_m,
+            beta=cfg.loss.beta,
+            token_mask=mask_m,
+            time_weight=t_weight,
+        )
+        delta_norm_val = float(delta_norm.item())
+    elif cfg.loss.objective == "awr":
+        loss_rl = compute_awr_loss(
+            x_theta=policy_out.cond_mean,
+            x_0=x_0,
+            advantage=adv_m,
+            tau=cfg.loss.awr_tau,
+            clip_min=cfg.loss.awr_clip_min,
+            clip_max=cfg.loss.awr_clip_max,
+            token_mask=mask_m,
+            time_weight=t_weight,
+        )
+        with torch.no_grad():
+            delta_norm_val = float(
+                (policy_out.cond_mean - old_cond_mean).pow(2).sum(dim=-1).sqrt().mean().item()
+            )
+    else:
+        raise ValueError(f"Unknown loss.objective '{cfg.loss.objective}'")
+
+    total_loss = loss_rl
+    cat_kl_val = 0.0
+    l2_ref_val = 0.0
+    critic_val = 0.0
+
+    if ref_out is not None and cfg.loss.cat_kl_coef > 0.0:
+        loss_kl = compute_categorical_kl(policy_out.logits, ref_out.logits, token_mask=mask_m)
+        total_loss = total_loss + cfg.loss.cat_kl_coef * loss_kl
+        cat_kl_val = float(loss_kl.item())
+
+    if ref_out is not None and cfg.loss.l2_ref_coef > 0.0:
+        loss_l2 = compute_l2_anchor(policy_out.cond_mean, ref_out.cond_mean, token_mask=mask_m)
+        total_loss = total_loss + cfg.loss.l2_ref_coef * loss_l2
+        l2_ref_val = float(loss_l2.item())
+
+    if critic is not None and policy_out.hidden is not None:
+        target_m = torch.full((m,), float(sample.reward), device=device, dtype=torch.float32)
+        loss_c = critic.compute_loss(policy_out.hidden, gamma_m, target_m, token_mask=mask_m)
+        total_loss = total_loss + cfg.critic.loss_coef * loss_c
+        critic_val = float(loss_c.item())
+
+    scale = float(sample.sample_weight) / max(weight_norm, 1e-8)
+    scaled_loss = total_loss * scale
+    metrics = {
+        "loss_rl": float(loss_rl.item()) * scale,
+        "loss_cat_kl": cat_kl_val * scale,
+        "loss_l2_ref": l2_ref_val * scale,
+        "loss_critic": critic_val * scale,
+        "delta_x_norm": delta_norm_val * scale,
+    }
+    return scaled_loss, metrics
+
+
+class CDLMTrainer:
+    """Coordinator for rollouts, DiffusionNFT updates, periodic evals, and <10GB storage."""
+
+    def __init__(
+        self,
+        cfg: ExperimentConfig,
+        adapter: SigmaAdapter,
+        train_items: Optional[List[PromptItem]] = None,
+        eval_items: Optional[List[PromptItem]] = None,
+        critic: Optional[ContextualBlockCritic] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.adapter = adapter
+        self.output_dir = Path(cfg.storage.output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        cfg.save_yaml(self.output_dir / "config.yaml")
+
+        if train_items is None or eval_items is None:
+            loaded_train, loaded_eval = load_datasets(cfg.data)
+            self.train_items = train_items if train_items is not None else loaded_train
+            self.eval_items = eval_items if eval_items is not None else loaded_eval
+        else:
+            self.train_items = train_items
+            self.eval_items = eval_items
+
+        if critic is not None:
+            self.critic = critic
+        elif cfg.critic.enabled:
+            self.critic = ContextualBlockCritic(
+                backbone_hidden_size=adapter.config.hidden_size,
+                critic_hidden_dim=cfg.critic.hidden_dim,
+            ).to(device=adapter.device, dtype=torch.float32)
+        else:
+            self.critic = None
+
+        param_groups: List[Dict[str, Any]] = [
+            {"params": list(lora_parameters(adapter.model)), "lr": cfg.train.lr}
+        ]
+        if self.critic is not None:
+            param_groups.append({"params": list(self.critic.parameters()), "lr": cfg.critic.lr})
+
+        self.optimizer = torch.optim.AdamW(
+            param_groups,
+            lr=cfg.train.lr,
+            weight_decay=cfg.train.weight_decay,
+            betas=cfg.train.betas,
+        )
+        self.scheduler = _build_lr_scheduler(
+            self.optimizer,
+            total_steps=cfg.train.total_steps,
+            warmup_steps=cfg.train.warmup_steps,
+            mode=cfg.train.lr_scheduler,
+        )
+        self.rng = random.Random(cfg.train.seed)
+        self.torch_gen = torch.Generator(device=adapter.device)
+        self.torch_gen.manual_seed(cfg.train.seed)
+
+        self.start_step = 0
+        self.best_pass_at_1 = -1.0
+        self.cum_rollout_tokens = 0
+        self.cum_rollout_blocks = 0
+        self.cum_rollout_nfe = 0
+        self.step0_per_id: Optional[Dict[str, bool]] = None
+
+    def resume(self, ckpt_path: Path) -> None:
+        meta = load_lora_checkpoint(ckpt_path, self.adapter.model, critic=self.critic)
+        self.start_step = int(meta.get("step", 0))
+        self.best_pass_at_1 = float(meta.get("best_pass_at_1", -1.0))
+        self.cum_rollout_tokens = int(meta.get("cum_rollout_tokens", 0))
+        self.cum_rollout_blocks = int(meta.get("cum_rollout_blocks", 0))
+        self.cum_rollout_nfe = int(meta.get("cum_rollout_nfe", 0))
+        for _ in range(self.start_step):
+            self.scheduler.step()
+
+    def _run_eval_and_save_best(self, step: int, wall_time_sec: float, mode: str) -> Dict[str, Any]:
+        num_samples = (
+            self.cfg.eval.full_eval_num_samples
+            if mode == "full"
+            else self.cfg.eval.fast_eval_num_samples
+        )
+        per_id_capture: Dict[str, bool] = {}
+        metrics = evaluate_model(
+            adapter=self.adapter,
+            eval_items=self.eval_items,
+            rollout_cfg=self.cfg.rollout,
+            eval_cfg=self.cfg.eval,
+            enable_thinking=self.cfg.model.enable_thinking,
+            add_bos=self.cfg.model.add_bos,
+            format_reward=self.cfg.loss.format_reward,
+            num_samples=num_samples,
+            mode=mode,
+            step=step,
+            wall_time_sec=wall_time_sec,
+            output_dir=self.output_dir,
+            active_adapter="policy",
+            baseline_per_id=self.step0_per_id,
+            out_per_id=per_id_capture,
+        )
+        if step == 0 and per_id_capture:
+            self.step0_per_id = per_id_capture
+        if metrics["pass_at_1"] >= self.best_pass_at_1:
+            self.best_pass_at_1 = metrics["pass_at_1"]
+            save_lora_checkpoint(
+                self.output_dir / "best_adapter.pt",
+                self.adapter.model,
+                critic=self.critic,
+                metadata={
+                    "step": step,
+                    "best_pass_at_1": self.best_pass_at_1,
+                    "cum_rollout_tokens": self.cum_rollout_tokens,
+                    "cum_rollout_blocks": self.cum_rollout_blocks,
+                    "cum_rollout_nfe": self.cum_rollout_nfe,
+                },
+            )
+        return metrics
+
+    def _collect_step_samples(
+        self,
+        step: int,
+    ) -> Tuple[List[TrainingBlockSample], RolloutBatchStats, float, float]:
+        self.adapter.model.eval()
+        batch_size = max(1, int(self.cfg.train.prompts_per_step))
+        items = [
+            self.train_items[(step * batch_size + i) % len(self.train_items)]
+            for i in range(batch_size)
+        ]
+
+        all_samples: List[TrainingBlockSample] = []
+        agg_stats = RolloutBatchStats()
+        rewards: List[float] = []
+        correct_flags: List[bool] = []
+        next_traj_id = 0
+
+        rollout_critic = self.critic if (self.critic is not None and self.cfg.critic.use_for_branching) else None
+
+        for item_idx, item in enumerate(items):
+            prompt_ids = encode_prompt_ids(
+                item,
+                self.adapter,
+                enable_thinking=self.cfg.model.enable_thinking,
+                add_bos=self.cfg.model.add_bos,
+            )
+            verifier = make_verifier_fn(item, format_reward=self.cfg.loss.format_reward)
+            base_seed = (step * 10007 + item_idx * 131 + int(self.cfg.train.seed)) % (2 ** 31)
+
+            if self.cfg.branching.enabled:
+                samples, trajs, st = generate_branched_group(
+                    adapter=self.adapter,
+                    prompt_ids=prompt_ids,
+                    ground_truth=item.ground_truth,
+                    verifier_fn=verifier,
+                    rollout_cfg=self.cfg.rollout,
+                    branch_cfg=self.cfg.branching,
+                    traj_id_start=next_traj_id,
+                    generator=self.torch_gen,
+                    base_seed=base_seed,
+                    critic=rollout_critic,
+                )
+            else:
+                samples, trajs, st = generate_sequence_group(
+                    adapter=self.adapter,
+                    prompt_ids=prompt_ids,
+                    ground_truth=item.ground_truth,
+                    verifier_fn=verifier,
+                    rollout_cfg=self.cfg.rollout,
+                    branch_cfg=self.cfg.branching,
+                    traj_id_start=next_traj_id,
+                    generator=self.torch_gen,
+                    base_seed=base_seed,
+                    critic=rollout_critic,
+                )
+
+            next_traj_id += len(trajs) + 1
+            all_samples.extend(samples)
+            agg_stats.rollout_tokens += st.rollout_tokens
+            agg_stats.rollout_blocks += st.rollout_blocks
+            agg_stats.rollout_nfe += st.rollout_nfe
+            agg_stats.num_roots += st.num_roots
+            agg_stats.num_branches += st.num_branches
+            agg_stats.active_groups += st.active_groups
+            agg_stats.total_groups += st.total_groups
+            rewards.extend(t.reward for t in trajs)
+            correct_flags.extend(t.is_correct for t in trajs)
+
+        mean_reward = sum(rewards) / max(len(rewards), 1)
+        pass_rate = sum(int(c) for c in correct_flags) / max(len(correct_flags), 1)
+        return all_samples, agg_stats, mean_reward, pass_rate
+
+    def _optimize_step(self, samples: List[TrainingBlockSample]) -> Dict[str, float]:
+        if not samples:
+            return {
+                "loss_rl": 0.0,
+                "loss_cat_kl": 0.0,
+                "loss_l2_ref": 0.0,
+                "loss_critic": 0.0,
+                "delta_x_norm": 0.0,
+                "grad_norm": 0.0,
+            }
+
+        self.adapter.model.train()
+        device = self.adapter.device
+        embedding_matrix = self.adapter.embedding_matrix()
+        steps_contract = int(self.adapter.native_nfe or self.cfg.rollout.steps)
+        gamma_grid = self.adapter.get_gamma_grid(
+            steps=steps_contract,
+            time_schedule=self.cfg.rollout.time_schedule,
+            sampling_gamma_bounds=self.cfg.rollout.sampling_gamma_bounds,
+            time_rho=self.cfg.rollout.time_rho,
+            device=device,
+        )
+
+        # Group blocks by trajectory so the clean prefix KV cache is computed once per trajectory.
+        by_traj: Dict[int, List[TrainingBlockSample]] = defaultdict(list)
+        for s in samples:
+            by_traj[s.traj_id].append(s)
+
+        total_weight_sum = sum(float(s.sample_weight) for s in samples)
+        accum_metrics = {
+            "loss_rl": 0.0,
+            "loss_cat_kl": 0.0,
+            "loss_l2_ref": 0.0,
+            "loss_critic": 0.0,
+            "delta_x_norm": 0.0,
+        }
+
+        all_trainable = list(lora_parameters(self.adapter.model))
+        if self.critic is not None:
+            all_trainable.extend(list(self.critic.parameters()))
+
+        grad_norm_val = 0.0
+        for epoch_idx in range(max(1, int(self.cfg.train.num_epochs))):
+            self.optimizer.zero_grad(set_to_none=True)
+            reuse_old = (
+                epoch_idx == 0
+                and self.cfg.lora.ema_decay <= 0.0
+                and self.cfg.lora.dropout <= 0.0
+            )
+
+            for _, traj_samples in by_traj.items():
+                traj_samples.sort(key=lambda x: x.block_idx)
+                last_s = traj_samples[-1]
+                # Full clean sequence up to the start of the last block (last block itself is noisy, not needed in clean cache).
+                full_clean = (
+                    torch.cat([last_s.prompt_ids, last_s.prefix_gen_ids], dim=0)
+                    if last_s.prefix_gen_ids.numel() > 0
+                    else last_s.prompt_ids
+                ).to(device=device, dtype=torch.long)
+
+                clean_len = int(full_clean.numel())
+                clean_valid = torch.ones(1, clean_len, dtype=torch.bool, device=device)
+                clean_pos = torch.arange(clean_len, device=device, dtype=torch.long).unsqueeze(0)
+                full_cache = self.adapter.new_cache()
+
+                require_clean_grad = not self.adapter.controller.stream_gated
+                self.adapter.encode_clean(
+                    token_ids=full_clean.unsqueeze(0),
+                    start=0,
+                    position_ids=clean_pos,
+                    key_valid=clean_valid,
+                    cache=full_cache,
+                    require_grad=require_clean_grad,
+                    active_adapter="policy",
+                )
+
+                if require_clean_grad:
+                    traj_loss: Optional[torch.Tensor] = None
+                    for s in traj_samples:
+                        p_len = int(s.prompt_ids.numel() + s.prefix_gen_ids.numel())
+                        p_cache = full_cache.slice_prefix(p_len)
+                        p_valid = clean_valid[:, :p_len]
+                        loss_b, m_b = _compute_block_loss(
+                            sample=s,
+                            adapter=self.adapter,
+                            cfg=self.cfg,
+                            prefix_cache=p_cache,
+                            prefix_key_valid=p_valid,
+                            embedding_matrix=embedding_matrix,
+                            gamma_grid=gamma_grid,
+                            rng=self.rng,
+                            critic=self.critic,
+                            weight_norm=total_weight_sum,
+                            reuse_policy_as_old=reuse_old,
+                        )
+                        traj_loss = loss_b if traj_loss is None else (traj_loss + loss_b)
+                        for k, v in m_b.items():
+                            accum_metrics[k] += v
+                    if traj_loss is not None:
+                        traj_loss.backward()
+                else:
+                    for s in traj_samples:
+                        p_len = int(s.prompt_ids.numel() + s.prefix_gen_ids.numel())
+                        p_cache = full_cache.slice_prefix(p_len)
+                        p_valid = clean_valid[:, :p_len]
+                        loss_b, m_b = _compute_block_loss(
+                            sample=s,
+                            adapter=self.adapter,
+                            cfg=self.cfg,
+                            prefix_cache=p_cache,
+                            prefix_key_valid=p_valid,
+                            embedding_matrix=embedding_matrix,
+                            gamma_grid=gamma_grid,
+                            rng=self.rng,
+                            critic=self.critic,
+                            weight_norm=total_weight_sum,
+                            reuse_policy_as_old=reuse_old,
+                        )
+                        loss_b.backward()
+                        for k, v in m_b.items():
+                            accum_metrics[k] += v
+
+            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
+                all_trainable, max_norm=float(self.cfg.train.max_grad_norm)
+            )
+            grad_norm_val = float(grad_norm_tensor.item())
+            self.optimizer.step()
+
+        self.scheduler.step()
+        num_epochs = max(1, int(self.cfg.train.num_epochs))
+        out = {k: v / num_epochs for k, v in accum_metrics.items()}
+        out["grad_norm"] = grad_norm_val
+        return out
+
+    def train(self) -> Dict[str, Any]:
+        trainable_params, total_params = count_parameters(self.adapter.model)
+        print(
+            f"[{self.cfg.name}] Starting training | trainable={trainable_params:,} / total={total_params:,} "
+            f"| stream_gated={self.cfg.lora.stream_gated} | branching={self.cfg.branching.enabled} "
+            f"| objective={self.cfg.loss.objective} | cat_kl={self.cfg.loss.cat_kl_coef}"
+        )
+
+        wall_start = time.time()
+        last_full_eval_time = wall_start
+        full_eval_interval_sec = float(self.cfg.eval.full_eval_every_hours) * 3600.0
+
+        last_eval_metrics: Optional[Dict[str, Any]] = None
+        if self.cfg.eval.run_initial_eval and self.start_step == 0:
+            last_eval_metrics = self._run_eval_and_save_best(
+                step=0, wall_time_sec=0.0, mode="fast"
+            )
+            print(f"[{self.cfg.name}] Step 0 fast eval: pass@1={last_eval_metrics['pass_at_1']:.4f}")
+
+        last_completed_step = self.start_step
+        stop_paths = [
+            self.output_dir / "STOP",
+            Path(self.cfg.storage.runs_root_dir) / "STOP",
+        ]
+
+        for step in range(self.start_step + 1, self.cfg.train.total_steps + 1):
+            if any(sp.exists() for sp in stop_paths):
+                print(f"[{self.cfg.name}] STOP file detected at step {last_completed_step}; exiting gracefully.")
+                break
+            step_start = time.time()
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+
+            # Snapshot / EMA update of old adapter pi_old before rollouts.
+            sync_old_adapter(self.adapter.model, ema_decay=self.cfg.lora.ema_decay)
+
+            samples, stats, mean_reward, pass_rate = self._collect_step_samples(step - 1)
+            self.cum_rollout_tokens += stats.rollout_tokens
+            self.cum_rollout_blocks += stats.rollout_blocks
+            self.cum_rollout_nfe += stats.rollout_nfe
+
+            opt_metrics = self._optimize_step(samples)
+
+            step_time = time.time() - step_start
+            wall_time = time.time() - wall_start
+            vram_gb = (
+                torch.cuda.max_memory_allocated() / (1024 ** 3)
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            active_frac = stats.active_groups / max(stats.total_groups, 1)
+
+            row = {
+                "step": step,
+                "wall_time_sec": round(wall_time, 2),
+                "wall_time_hours": round(wall_time / 3600.0, 4),
+                "mean_reward": round(mean_reward, 4),
+                "rollout_pass_rate": round(pass_rate, 4),
+                "active_groups_frac": round(active_frac, 4),
+                "num_train_blocks": len(samples),
+                "num_roots": stats.num_roots,
+                "num_branches": stats.num_branches,
+                "loss_rl": round(opt_metrics["loss_rl"], 6),
+                "loss_cat_kl": round(opt_metrics["loss_cat_kl"], 6),
+                "loss_l2_ref": round(opt_metrics["loss_l2_ref"], 6),
+                "loss_critic": round(opt_metrics["loss_critic"], 6),
+                "delta_x_norm": round(opt_metrics["delta_x_norm"], 6),
+                "grad_norm": round(opt_metrics["grad_norm"], 4),
+                "lr": self.optimizer.param_groups[0]["lr"],
+                "cum_rollout_tokens": self.cum_rollout_tokens,
+                "cum_rollout_blocks": self.cum_rollout_blocks,
+                "cum_rollout_nfe": self.cum_rollout_nfe,
+                "step_time_sec": round(step_time, 2),
+                "vram_peak_gb": round(vram_gb, 2),
+            }
+            with (self.output_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+            if step % max(1, int(self.cfg.train.log_every_steps)) == 0:
+                print(
+                    f"[{self.cfg.name}] step={step}/{self.cfg.train.total_steps} "
+                    f"r={mean_reward:.3f} pass={pass_rate:.3f} "
+                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f} "
+                    f"toks={self.cum_rollout_tokens} dt={step_time:.1f}s"
+                )
+
+            # Dual-trigger periodic evaluation: wall-clock (default 3h) + fast step probe.
+            now = time.time()
+            due_full_wall = (
+                full_eval_interval_sec > 0 and (now - last_full_eval_time) >= full_eval_interval_sec
+            )
+            due_full_step = (
+                self.cfg.eval.full_eval_every_steps > 0
+                and step % self.cfg.eval.full_eval_every_steps == 0
+            )
+            due_fast = (
+                self.cfg.eval.fast_eval_every_steps > 0
+                and step % self.cfg.eval.fast_eval_every_steps == 0
+            )
+
+            if due_full_wall or due_full_step:
+                last_eval_metrics = self._run_eval_and_save_best(
+                    step=step, wall_time_sec=now - wall_start, mode="full"
+                )
+                last_full_eval_time = time.time()
+                print(
+                    f"[{self.cfg.name}] Step {step} FULL eval ({last_eval_metrics['wall_time_hours']:.2f}h): "
+                    f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                )
+            elif due_fast:
+                last_eval_metrics = self._run_eval_and_save_best(
+                    step=step, wall_time_sec=now - wall_start, mode="fast"
+                )
+                print(
+                    f"[{self.cfg.name}] Step {step} fast eval: "
+                    f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                )
+
+            # Rolling compact LoRA checkpointing + <10GB disk guard.
+            if (
+                self.cfg.storage.save_every_steps > 0
+                and step % self.cfg.storage.save_every_steps == 0
+            ):
+                save_lora_checkpoint(
+                    self.output_dir / f"ckpt_step_{step:06d}.pt",
+                    self.adapter.model,
+                    critic=self.critic,
+                    metadata={
+                        "step": step,
+                        "best_pass_at_1": self.best_pass_at_1,
+                        "cum_rollout_tokens": self.cum_rollout_tokens,
+                        "cum_rollout_blocks": self.cum_rollout_blocks,
+                        "cum_rollout_nfe": self.cum_rollout_nfe,
+                    },
+                )
+                _prune_run_checkpoints(
+                    self.output_dir, max_keep=int(self.cfg.storage.max_checkpoints_to_keep)
+                )
+                enforce_disk_budget(
+                    Path(self.cfg.storage.runs_root_dir),
+                    max_total_gb=float(self.cfg.storage.max_total_runs_gb),
+                )
+            last_completed_step = step
+
+        # Final save & eval at completion (or graceful STOP).
+        if (
+            self.cfg.eval.full_eval_num_samples > 0
+            and (last_eval_metrics is None or last_eval_metrics.get("step") != last_completed_step)
+        ):
+            last_eval_metrics = self._run_eval_and_save_best(
+                step=last_completed_step,
+                wall_time_sec=time.time() - wall_start,
+                mode="full",
+            )
+            print(
+                f"[{self.cfg.name}] Final eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
+            )
+
+        save_lora_checkpoint(
+            self.output_dir / "final_adapter.pt",
+            self.adapter.model,
+            critic=self.critic,
+            metadata={
+                "step": last_completed_step,
+                "best_pass_at_1": self.best_pass_at_1,
+                "cum_rollout_tokens": self.cum_rollout_tokens,
+                "cum_rollout_blocks": self.cum_rollout_blocks,
+                "cum_rollout_nfe": self.cum_rollout_nfe,
+            },
+        )
+        enforce_disk_budget(
+            Path(self.cfg.storage.runs_root_dir),
+            max_total_gb=float(self.cfg.storage.max_total_runs_gb),
+        )
+        return {
+            "final_step": last_completed_step,
+            "best_pass_at_1": self.best_pass_at_1,
+            "last_eval": last_eval_metrics,
+            "cum_rollout_tokens": self.cum_rollout_tokens,
+        }

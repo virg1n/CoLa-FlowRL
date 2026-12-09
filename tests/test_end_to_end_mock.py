@@ -1,0 +1,667 @@
+"""End-to-end tests using a tiny self-contained Sigma architecture fixture (CPU offline)."""
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from compare_runs import summarize_runs
+from cdlm_rl.config import DataConfig, EvalConfig, ExperimentConfig, RolloutConfig, load_config
+from cdlm_rl.data import PromptItem, encode_prompt_ids, load_datasets
+from cdlm_rl.evaluator import _left_pad_batch, evaluate_model
+from cdlm_rl.lora import inject_stream_gated_lora, load_lora_checkpoint, save_lora_checkpoint
+from cdlm_rl.rollout import rollout_from_cache
+from cdlm_rl.sigma_adapter import SigmaAdapter, SigmaKVCache, gamma_embed
+from cdlm_rl.trainer import CDLMTrainer, enforce_disk_budget
+
+
+# ---------------------------------------------------------------------------
+# Minimal self-contained Nemotron-Labs-Sigma fixture matching exact math
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TinySigmaConfig:
+    vocab_size: int = 128
+    hidden_size: int = 64
+    intermediate_size: int = 128
+    num_hidden_layers: int = 2
+    num_attention_heads: int = 4
+    num_key_value_heads: int = 2
+    head_dim: int = 16
+    max_position_embeddings: int = 256
+    rms_norm_eps: float = 1e-5
+    embed_dim: int = 16
+    block_size: int = 8
+    replaid_selfcond: bool = True
+    replaid_disable_output_prior: bool = False
+    replaid_disable_time_conditioning: bool = False
+    pad_token_id: int = 0
+    bos_token_id: int = 1
+    eos_token_id: int = 2
+    native_family: str | None = None
+    native_nfe: int | None = None
+    sampling_gamma_bounds: tuple[float, float] | None = None
+    rope_parameters: dict = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.rope_parameters is None:
+            self.rope_parameters = {
+                "rope_theta": 10000.0,
+                "original_max_position_embeddings": 256,
+                "llama_4_scaling_beta": 0.1,
+            }
+
+
+class TinyRotary(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig):
+        super().__init__()
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    @torch.no_grad()
+    def forward(self, position_ids: torch.Tensor, dtype: torch.dtype):
+        inv_freq = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
+        freqs = (inv_freq @ position_ids[:, None, :].float()).transpose(1, 2)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    return torch.cat((-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1)
+
+
+class TinyRMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
+        xf = x.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * xf.to(dt)
+
+
+class TinyAttention(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.head_dim = cfg.head_dim
+        self.num_heads = cfg.num_attention_heads
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+        self.scaling = self.head_dim ** -0.5
+        self.llama4_beta = cfg.rope_parameters["llama_4_scaling_beta"]
+        self.llama4_orig_max = cfg.rope_parameters["original_max_position_embeddings"]
+        h = cfg.hidden_size
+        self.q_proj = nn.Linear(h, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(h, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(h, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, h, bias=False)
+
+    def forward(self, hidden, cos, sin, storage_positions, attn_mask, cache, cache_mode):
+        b, q_len, _ = hidden.shape
+        q = self.q_proj(hidden).view(b, q_len, -1, self.head_dim).transpose(1, 2)
+        k = self.k_proj(hidden).view(b, q_len, -1, self.head_dim).transpose(1, 2)
+        v = self.v_proj(hidden).view(b, q_len, -1, self.head_dim).transpose(1, 2)
+        c = cos.unsqueeze(1)
+        s = sin.unsqueeze(1)
+        q = (q * c) + (_rotate_half(q) * s)
+        k = (k * c) + (_rotate_half(k) * s)
+
+        scale = 1.0 + self.llama4_beta * torch.log(
+            1.0 + torch.floor(storage_positions.float() / self.llama4_orig_max)
+        )
+        q = q * scale.view(1, 1, -1, 1).to(q.dtype)
+
+        if cache is not None:
+            if cache_mode == "write":
+                k, v = cache.write(self.layer_idx, k, v)
+            else:
+                k, v = cache.read(self.layer_idx, k, v)
+
+        k = k.repeat_interleave(self.num_kv_groups, dim=1)
+        v = v.repeat_interleave(self.num_kv_groups, dim=1)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scaling)
+        return self.o_proj(out.transpose(1, 2).reshape(b, q_len, -1))
+
+
+class TinyMLP(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig):
+        super().__init__()
+        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class TinyLayer(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig, layer_idx: int):
+        super().__init__()
+        self.self_attn = TinyAttention(cfg, layer_idx)
+        self.mlp = TinyMLP(cfg)
+        self.input_layernorm = TinyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attention_layernorm = TinyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+
+    def forward(self, hidden, cos, sin, storage_positions, attn_mask, cache, cache_mode):
+        hidden = hidden + self.self_attn(
+            self.input_layernorm(hidden), cos, sin, storage_positions, attn_mask, cache, cache_mode
+        )
+        hidden = hidden + self.mlp(self.post_attention_layernorm(hidden))
+        return hidden
+
+
+class TinyEncoder(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.layers = nn.ModuleList(TinyLayer(cfg, i) for i in range(cfg.num_hidden_layers))
+        self.norm = TinyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.rotary_emb = TinyRotary(cfg)
+
+    def forward(self, inputs_embeds, position_ids, storage_positions, attn_mask, cache, cache_mode):
+        cos, sin = self.rotary_emb(position_ids, inputs_embeds.dtype)
+        h = inputs_embeds
+        for layer in self.layers:
+            h = layer(h, cos, sin, storage_positions, attn_mask, cache, cache_mode)
+        return self.norm(h)
+
+
+class TinyEmbeddingMatrix(nn.Module):
+    def __init__(self, vocab_size: int, embed_dim: int):
+        super().__init__()
+        m = torch.randn(vocab_size, embed_dim)
+        m = m / m.norm(p=2, dim=1, keepdim=True)
+        self.matrix = nn.Parameter(m)
+
+    def forward(self) -> torch.Tensor:
+        m = self.matrix.float()
+        return m / (torch.linalg.norm(m, dim=1, keepdim=True) + 1e-8)
+
+
+class TinyGammaBounds(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.endpoint_values = nn.Parameter(torch.tensor([-3.0, 6.0]))
+
+    def forward(self):
+        return self.endpoint_values[0].double(), self.endpoint_values[1].double()
+
+
+class TinySigmaModel(nn.Module):
+    def __init__(self, cfg: TinySigmaConfig):
+        super().__init__()
+        self.config = cfg
+        self.generation_config = SimpleNamespace(eos_token_id=11)
+        self.encoder = TinyEncoder(cfg)
+        self.diffusion_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        self.gamma_bounds = TinyGammaBounds()
+        self.replaid_embedding_matrix = TinyEmbeddingMatrix(cfg.vocab_size, cfg.embed_dim)
+        self.replaid_input_linear = nn.Linear(cfg.embed_dim, cfg.hidden_size, bias=False)
+        self.replaid_selfcond_linear = nn.Linear(cfg.embed_dim, cfg.hidden_size, bias=False)
+        self.replaid_gamma_linear = nn.Linear(64, cfg.hidden_size, bias=False)
+
+    def _encode_clean(self, token_ids, start, position_ids, key_valid, cache):
+        q_global = start + torch.arange(token_ids.shape[1], device=token_ids.device)
+        k_global = torch.arange(start + token_ids.shape[1], device=token_ids.device)
+        mask = (q_global[None, :, None] >= k_global[None, None, :]) & key_valid[:, None, :]
+        return self.encoder(
+            self.encoder.embed_tokens(token_ids),
+            position_ids=position_ids,
+            storage_positions=q_global,
+            attn_mask=mask.unsqueeze(1),
+            cache=cache,
+            cache_mode="write",
+        )
+
+    def _denoise_block_core_ref(
+        self, z, gamma_t, cache, key_valid, block_position_ids, embedding_matrix, x_selfcond, guidance_scale
+    ):
+        cfg = self.config
+        b, block, ed = z.shape
+        device = z.device
+        context_len = cache.seq_length()
+        gamma_tok = gamma_t.reshape(1, 1).expand(b, block)
+        alpha_sq = torch.sigmoid(-gamma_tok)
+        sigma_sq = torch.sigmoid(gamma_tok)
+        alpha = alpha_sq.sqrt()
+        z_var = alpha_sq / ed + sigma_sq
+        x_in = (z / z_var.sqrt().unsqueeze(-1)).float()
+        h = F.linear(x_in, self.replaid_input_linear.weight.float())
+        h_uncond = h
+        if cfg.replaid_selfcond and x_selfcond is not None:
+            h = h + F.linear(x_selfcond.float() * math.sqrt(ed), self.replaid_selfcond_linear.weight.float())
+        t_emb = F.linear(gamma_embed(gamma_tok.float(), 64), self.replaid_gamma_linear.weight.float())
+        h = h + t_emb
+        h_uncond = h_uncond + t_emb
+        block_storage_positions = context_len + torch.arange(block, device=device)
+
+        def head(hid, z_loc):
+            logits = self.diffusion_head(hid).float()
+            z_scaled = (alpha / sigma_sq).unsqueeze(-1).float() * z_loc.float()
+            return logits + z_scaled @ embedding_matrix.t()
+
+        mask = torch.ones(b, block, context_len + block, dtype=torch.bool, device=device)
+        mask[:, :, :context_len] = key_valid[:, None, :]
+        hidden = self.encoder(h, block_position_ids, block_storage_positions, mask.unsqueeze(1), cache, "read")
+        logits = head(hidden, z)
+        cond_mean = F.softmax(logits, dim=-1) @ embedding_matrix
+        w = float(guidance_scale)
+        if w != 1.0:
+            hidden_u = self.encoder(h_uncond, block_position_ids, block_storage_positions, None, None, None)
+            x_u = F.softmax(head(hidden_u, z), dim=-1) @ embedding_matrix
+            x_guided = x_u + w * (cond_mean - x_u)
+        else:
+            x_guided = cond_mean
+        return logits, x_guided, cond_mean
+
+
+class TinyTokenizer:
+    eos_token_id = 11
+    pad_token_id = 0
+    unk_token_id = 3
+    chat_template = "tiny"
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return 11 if tok == "<|im_end|>" else 3
+
+    def apply_chat_template(self, history, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+        return f"USER: {history[-1]['content']} ASSISTANT:"
+
+    def __call__(self, text: str, return_tensors="pt", add_special_tokens=True):
+        ids = [1] + [((ord(c) % 100) + 12) for c in text[:24]]
+        return SimpleNamespace(input_ids=torch.tensor([ids], dtype=torch.long))
+
+    def decode(self, ids, skip_special_tokens=True) -> str:
+        # Produce deterministic math answers mixed with tokens so some rollouts pass and some fail.
+        s = sum(int(i) for i in ids)
+        if s % 3 == 0:
+            return r"Let us solve it. \boxed{42}"
+        if s % 3 == 1:
+            return r"Calculation gives \boxed{17}"
+        return "Unsure about answer."
+
+
+def _build_tiny_adapter(stream_gated: bool = True, grad_ckpt: bool = False) -> SigmaAdapter:
+    torch.manual_seed(7)
+    cfg = TinySigmaConfig()
+    model = TinySigmaModel(cfg)
+    tok = TinyTokenizer()
+    from cdlm_rl.config import LoRAConfig
+
+    ctrl = inject_stream_gated_lora(model, LoRAConfig(r=4, alpha=8.0, stream_gated=stream_gated))
+    return SigmaAdapter(model=model, tokenizer=tok, controller=ctrl, gradient_checkpointing=grad_ckpt)
+
+
+# ---------------------------------------------------------------------------
+# Parity & End-to-End Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sigma_adapter_exact_denoise_and_kv_parity():
+    adapter = _build_tiny_adapter(stream_gated=True)
+    model: TinySigmaModel = adapter.model  # type: ignore[assignment]
+    cfg = model.config
+
+    prompt = torch.tensor([[1, 20, 21, 22, 23]], dtype=torch.long)
+    key_valid = torch.ones_like(prompt, dtype=torch.bool)
+    pos = torch.arange(prompt.shape[1]).unsqueeze(0)
+
+    c_ref = SigmaKVCache(cfg.num_hidden_layers)
+    c_adp = adapter.new_cache()
+    with adapter.controller.use(None, "clean"):
+        model._encode_clean(prompt, 0, pos, key_valid, c_ref)
+    adapter.encode_clean(prompt, 0, pos, key_valid, c_adp, require_grad=False, active_adapter="policy")
+
+    for l_idx in range(cfg.num_hidden_layers):
+        assert torch.equal(c_ref.keys[l_idx], c_adp.keys[l_idx])
+        assert torch.equal(c_ref.values[l_idx], c_adp.values[l_idx])
+
+    z = torch.randn(1, cfg.block_size, cfg.embed_dim, dtype=torch.float64)
+    sc = torch.randn(1, cfg.block_size, cfg.embed_dim, dtype=torch.float32)
+    gamma_t = torch.tensor([1.5], dtype=torch.float64)
+    b_pos = torch.arange(prompt.shape[1], prompt.shape[1] + cfg.block_size).unsqueeze(0)
+    emb = adapter.embedding_matrix()
+
+    with adapter.controller.use(None, "noisy"):
+        ref_logits, ref_xg, ref_cm = model._denoise_block_core_ref(
+            z, gamma_t, c_ref, key_valid, b_pos, emb, sc, guidance_scale=2.5
+        )
+    out = adapter.denoise_block(
+        z, gamma_t, c_adp, key_valid, b_pos, emb, x_selfcond=sc, guidance_scale=2.5, active_adapter=None
+    )
+
+    assert torch.allclose(ref_logits, out.logits, atol=1e-5)
+    assert torch.allclose(ref_xg, out.x_guided, atol=1e-5)
+    assert torch.allclose(ref_cm, out.cond_mean, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "cfg_name",
+    [
+        "exp0_seq_nft_kl.yaml",
+        "exp1_block_nft_kl.yaml",
+        "exp2_block_awr_kl.yaml",
+        "exp3_block_nft_nokl.yaml",
+        "exp4_block_nft_critic.yaml",
+        "exp5_block_nft_full_lora.yaml",
+    ],
+)
+def test_end_to_end_all_configs(tmp_path: Path, cfg_name: str):
+    cfg = load_config(ROOT / "configs" / cfg_name)
+    cfg.model.device = "cpu"
+    cfg.model.dtype = "float32"
+    cfg.lora.r = 4
+    cfg.lora.alpha = 8.0
+    cfg.rollout.max_new_tokens = 16
+    cfg.rollout.block_length = 8
+    cfg.rollout.steps = 3
+    cfg.rollout.guidance_scale = 1.5
+    cfg.branching.group_size = 3
+    cfg.branching.root_group_size = 2
+    cfg.branching.branch_width = 2
+    cfg.branching.skip_zero_variance = False  # force optimization step even if tiny mock has same reward
+    cfg.loss.num_train_timesteps_per_block = 2
+    cfg.train.total_steps = 2
+    cfg.train.prompts_per_step = 1
+    cfg.eval.fast_eval_every_steps = 1
+    cfg.eval.fast_eval_num_samples = 2
+    cfg.eval.full_eval_num_samples = 2
+    cfg.eval.eval_batch_size = 2
+    cfg.storage.output_dir = str(tmp_path / "runs" / cfg.name)
+    cfg.storage.runs_root_dir = str(tmp_path / "runs")
+    cfg.storage.save_every_steps = 1
+    cfg.storage.max_checkpoints_to_keep = 1
+
+    adapter = _build_tiny_adapter(stream_gated=cfg.lora.stream_gated)
+    items = [
+        PromptItem(prompt_id="p0", question="What is 20 + 22?", ground_truth="42"),
+        PromptItem(prompt_id="p1", question="What is 6 * 7?", ground_truth="42"),
+    ]
+
+    init_b = adapter.model.encoder.layers[0].self_attn.q_proj.lora_B.detach().clone()
+    trainer = CDLMTrainer(cfg=cfg, adapter=adapter, train_items=items, eval_items=items)
+    summary = trainer.train()
+
+    assert summary["final_step"] == 2
+    final_b = adapter.model.encoder.layers[0].self_attn.q_proj.lora_B.detach().clone()
+    assert not torch.equal(init_b, final_b), f"{cfg_name} did not update LoRA weights"
+
+    run_dir = Path(cfg.storage.output_dir)
+    assert (run_dir / "train_metrics.jsonl").exists()
+    assert (run_dir / "eval_metrics.jsonl").exists()
+    assert (run_dir / "best_adapter.pt").exists()
+    assert (run_dir / "final_adapter.pt").exists()
+
+    # Verify rolling pruning kept at most 1 ckpt_step file
+    assert len(list(run_dir.glob("ckpt_step_*.pt"))) <= 1
+
+    # Verify exact checkpoint reload
+    adapter2 = _build_tiny_adapter(stream_gated=cfg.lora.stream_gated)
+    load_lora_checkpoint(run_dir / "final_adapter.pt", adapter2.model)
+    reloaded_b = adapter2.model.encoder.layers[0].self_attn.q_proj.lora_B.detach()
+    assert torch.allclose(final_b.to(torch.bfloat16).float(), reloaded_b, atol=1e-2)
+
+    # Verify compare_runs summary parser
+    rows = summarize_runs(Path(cfg.storage.runs_root_dir))
+    assert len(rows) == 1
+    assert rows[0]["step"] == 2
+
+    # Verify disk guard pruning works
+    save_lora_checkpoint(run_dir / "ckpt_step_000001.pt", adapter.model)
+    save_lora_checkpoint(run_dir / "ckpt_step_000002.pt", adapter.model)
+    removed = enforce_disk_budget(Path(cfg.storage.runs_root_dir), max_total_gb=1e-9)
+    assert removed >= 2
+    assert (run_dir / "best_adapter.pt").exists()  # never deletes best_adapter.pt
+
+
+def test_left_padded_nan_safety_and_eval_batching():
+    adapter = _build_tiny_adapter(stream_gated=True)
+    p_short = torch.tensor([12, 13, 14, 15, 16], dtype=torch.long)
+    p_long = torch.arange(20, 39, dtype=torch.long)
+    input_ids, key_valid, pos_ids, prompt_lengths = _left_pad_batch(
+        [p_short, p_long], adapter.pad_token_id, adapter.device
+    )
+    cache = adapter.new_cache()
+    hidden = adapter.encode_clean(input_ids, 0, pos_ids, key_valid, cache, require_grad=False)
+    assert torch.isfinite(hidden).all()
+    for li in range(len(cache.keys)):
+        assert torch.isfinite(cache.keys[li]).all()
+        assert torch.isfinite(cache.values[li]).all()
+
+    rcfg = RolloutConfig(max_new_tokens=16, block_length=8, steps=3, guidance_scale=1.5)
+    ecfg = EvalConfig(eval_batch_size=2, eval_seed=99)
+    items = [
+        PromptItem(prompt_id="short", question="1+1?", ground_truth="42"),
+        PromptItem(prompt_id="long", question="A very long math question with many words to test left padding.", ground_truth="42"),
+    ]
+    res = evaluate_model(adapter, items, rcfg, ecfg, num_samples=2, mode="test_pad")
+    assert res["num_samples"] == 2
+
+
+def test_per_row_seed_invariance_and_dynamic_eos_compaction():
+    adapter = _build_tiny_adapter(stream_gated=True)
+    rcfg = RolloutConfig(
+        max_new_tokens=16,
+        block_length=8,
+        steps=3,
+        sampler="ddpm",
+        guidance_scale=1.5,
+        last_step_sampling="softmax",
+    )
+    p0 = torch.tensor([12, 13, 14, 15, 16], dtype=torch.long)
+    p1 = torch.tensor([20, 21, 22, 23, 24, 25, 26, 27], dtype=torch.long)
+    seeds = [101, 202]
+
+    # Verify batched vs single-row exact invariance with real model (no EOS patch needed first)
+    orig_denoise = adapter.denoise_block
+
+    def _run_single(p, s):
+        iv, kv, pos, plen = _left_pad_batch([p], adapter.pad_token_id, adapter.device)
+        c = adapter.new_cache()
+        adapter.encode_clean(iv, 0, pos, kv, c)
+        trajs, _, _ = rollout_from_cache(
+            adapter, [p], c, kv, plen, rcfg, row_seeds=[s], active_adapter="policy", cache_step_records=False
+        )
+        return trajs[0]
+
+    t0_single = _run_single(p0, seeds[0])
+    t1_single = _run_single(p1, seeds[1])
+
+    iv, kv, pos, plen = _left_pad_batch([p0, p1], adapter.pad_token_id, adapter.device)
+    c_batch = adapter.new_cache()
+    adapter.encode_clean(iv, 0, pos, kv, c_batch)
+    t_batch, _, _ = rollout_from_cache(
+        adapter, [p0, p1], c_batch, kv, plen, rcfg, row_seeds=seeds, active_adapter="policy", cache_step_records=False
+    )
+    assert torch.equal(t0_single.gen_ids, t_batch[0].gen_ids)
+    assert torch.equal(t1_single.gen_ids, t_batch[1].gen_ids)
+
+    # Now verify dynamic batch compaction when row 0 hits EOS in block 0 and row 1 continues to block 1.
+    call_counter = {"n": 0}
+
+    def _eos_denoise(*args, **kwargs):
+        out = orig_denoise(*args, **kwargs)
+        if kwargs.get("compute_mean") is False and call_counter["n"] == 0:
+            call_counter["n"] += 1
+            logits = out.logits.clone()
+            # Force row 0 to argmax/softmax to token 11 (EOS), and forbid 11 in row 1
+            logits[0, :, :] = -1e4
+            logits[0, 2, 11] = 1e4
+            if logits.shape[0] > 1:
+                logits[1, :, 11] = -1e4
+            out.logits = logits
+        elif kwargs.get("compute_mean") is False:
+            logits = out.logits.clone()
+            logits[:, :, 11] = -1e4
+            out.logits = logits
+        return out
+
+    adapter.denoise_block = _eos_denoise  # type: ignore[method-assign]
+    iv2, kv2, pos2, plen2 = _left_pad_batch([p0, p1], adapter.pad_token_id, adapter.device)
+    c_comp = adapter.new_cache()
+    adapter.encode_clean(iv2, 0, pos2, kv2, c_comp)
+    t_comp, _, _ = rollout_from_cache(
+        adapter, [p0, p1], c_comp, kv2, plen2, rcfg, row_seeds=seeds, active_adapter="policy", cache_step_records=False
+    )
+    assert t_comp[0].stopped_by_eos is True
+    assert t_comp[0].num_blocks == 1
+    assert t_comp[1].num_blocks == 2
+    assert torch.equal(t_comp[1].gen_ids, t1_single.gen_ids)
+
+
+def test_ebg_offline_loader_add_bos_and_stop_file(tmp_path: Path):
+    import json
+
+    # 1. Verify add_special_tokens=False & add_bos behavior
+    adapter = _build_tiny_adapter()
+    # Replace tokenizer with one that tracks add_special_tokens flag
+    seen_flags = []
+
+    class TrackingTok:
+        eos_token_id = 11
+        bos_token_id = 1
+        pad_token_id = 0
+        unk_token_id = 3
+        chat_template = "tiny"
+
+        def convert_tokens_to_ids(self, tok):
+            return 11 if tok == "<|im_end|>" else 3
+
+        def apply_chat_template(self, history, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            return "hello"
+
+        def __call__(self, text, add_special_tokens=True):
+            seen_flags.append(add_special_tokens)
+            return type("TokOut", (), {"input_ids": [10, 20, 30]})()
+
+    adapter.tokenizer = TrackingTok()
+    item = PromptItem(prompt_id="x", question="q", ground_truth="42")
+    ids_nobos = encode_prompt_ids(item, adapter, add_bos=False)
+    ids_bos = encode_prompt_ids(item, adapter, add_bos=True)
+    assert seen_flags == [False, False]
+    assert ids_nobos.tolist() == [10, 20, 30]
+    assert ids_bos.tolist() == [1, 10, 20, 30]
+
+    # 2. Verify EBG offline JSONL discovery + math_l35 dev_ids exclusion
+    ebg_dir = tmp_path / "ebg_data"
+    ebg_dir.mkdir()
+    (ebg_dir / "math_train12k.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"uid": "train/1", "question": "q1", "gold": "1", "level": 3}),
+                json.dumps({"uid": "train/2", "question": "q2", "gold": "2", "level": 5}),
+                json.dumps({"uid": "train/3", "question": "q3", "gold": "3", "level": 1}),
+                json.dumps({"uid": "train/dev", "question": "qd", "gold": "4", "level": 4}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ebg_dir / "math500.jsonl").write_text(
+        json.dumps({"uid": "test/1", "question": "qe", "gold": "5", "level": 4}) + "\n",
+        encoding="utf-8",
+    )
+    (ebg_dir / "dev_ids.json").write_text(json.dumps({"ids": ["train/dev"]}), encoding="utf-8")
+
+    tr, ev = load_datasets(DataConfig(dataset="math_l35", ebg_data_dir=str(ebg_dir)))
+    assert {x.prompt_id for x in tr} == {"train/1", "train/2"}
+    assert [x.prompt_id for x in ev] == ["test/1"]
+
+    # 3. Verify graceful STOP file interruption
+    adapter2 = _build_tiny_adapter()
+    cfg = load_config(ROOT / "configs" / "exp1_block_nft_kl.yaml")
+    cfg.model.device = "cpu"
+    cfg.model.dtype = "float32"
+    cfg.train.total_steps = 5
+    cfg.eval.run_initial_eval = False
+    cfg.eval.full_eval_num_samples = 1
+    cfg.rollout.max_new_tokens = 8
+    cfg.rollout.block_length = 8
+    cfg.rollout.steps = 2
+    run_dir = tmp_path / "runs" / "stop_test"
+    run_dir.mkdir(parents=True)
+    (run_dir / "STOP").write_text("stop", encoding="utf-8")
+    cfg.storage.output_dir = str(run_dir)
+    cfg.storage.runs_root_dir = str(tmp_path / "runs")
+
+    trainer = CDLMTrainer(cfg=cfg, adapter=adapter2, train_items=[item], eval_items=[item])
+    summary = trainer.train()
+    assert summary["final_step"] == 0
+    assert (run_dir / "final_adapter.pt").exists()
+
+
+def test_branch_grading_sees_full_prefix_plus_suffix_and_fp32_cache():
+    from cdlm_rl.config import BranchingConfig
+    from cdlm_rl.rollout import generate_branched_group
+
+    adapter = _build_tiny_adapter(stream_gated=True)
+    # Track exact token lengths decoded during grading so we verify branches include parent prefix!
+    decoded_lengths = []
+    orig_decode = adapter.tokenizer.decode
+
+    def _tracking_decode(ids, skip_special_tokens=True):
+        decoded_lengths.append(len(ids))
+        return orig_decode(ids, skip_special_tokens=skip_special_tokens)
+
+    adapter.tokenizer.decode = _tracking_decode  # type: ignore[method-assign]
+
+    rcfg = RolloutConfig(
+        max_new_tokens=16,
+        block_length=8,
+        steps=2,
+        guidance_scale=1.0,
+        last_step_sampling="argmax",
+        cache_step_records=True,
+    )
+    bcfg = BranchingConfig(
+        enabled=True,
+        root_group_size=2,
+        num_branch_points=1,
+        branch_width=2,
+        min_branch_block_idx=1,
+        skip_zero_variance=False,
+    )
+    prompt_ids = torch.tensor([1, 20, 21, 22, 23], dtype=torch.long)
+
+    # Return reward=0 for roots so branching is guaranteed to trigger, then reward=[1, 0] for branches.
+    call_idx = {"n": 0}
+
+    def _verifier(text, gt):
+        call_idx["n"] += 1
+        if call_idx["n"] <= 2:
+            return 0.0, None, False, False
+        ok = (call_idx["n"] % 2 == 1)
+        return (1.0 if ok else 0.0), ("42" if ok else "0"), ok, True
+
+    samples, trajs, stats = generate_branched_group(
+        adapter=adapter,
+        prompt_ids=prompt_ids,
+        ground_truth="42",
+        verifier_fn=_verifier,
+        rollout_cfg=rcfg,
+        branch_cfg=bcfg,
+        base_seed=77,
+    )
+    assert stats.num_branches == 2
+    # Branch trajectories (calls 3 and 4) branched at block 1 (8 prefix tokens) + 8 suffix tokens = 16 tokens.
+    assert len(decoded_lengths) == 4
+    assert decoded_lengths[2] >= 9 and decoded_lengths[3] >= 9
+    # Verify cached step records use float32 precision (not bf16).
+    assert samples and samples[0].step_records[0].z.dtype == torch.float32
