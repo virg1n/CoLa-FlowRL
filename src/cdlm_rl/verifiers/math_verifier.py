@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Optional, Tuple
+import warnings
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 for _pylib in (_REPO_ROOT / ".pylib", _REPO_ROOT.parent / "EBG" / ".pylib"):
@@ -154,7 +155,7 @@ def normalize_math_answer(ans: Optional[str]) -> str:
 
 
 def _try_parse_number(s: str) -> Optional[Fraction]:
-    if not s:
+    if not s or len(s) > 128:
         return None
     m = re.fullmatch(r"\(?(-?\d+(?:\.\d+)?)\)?/\(?(-?\d+(?:\.\d+)?)\)?", s)
     if m:
@@ -193,13 +194,18 @@ def _answers_equivalent(pred_norm: str, gt_norm: str) -> bool:
     if f_pred is not None and f_gt is not None:
         if f_pred == f_gt:
             return True
-        if abs(float(f_pred) - float(f_gt)) <= 1e-6 * max(1.0, abs(float(f_gt))):
-            return True
-
-    if sp is not None:
         try:
-            expr_p = sp.sympify(pred_norm.replace("^", "**"))
-            expr_g = sp.sympify(gt_norm.replace("^", "**"))
+            if abs(float(f_pred) - float(f_gt)) <= 1e-6 * max(1.0, abs(float(f_gt))):
+                return True
+        except (OverflowError, ValueError):
+            pass
+
+    if sp is not None and len(pred_norm) <= 200 and len(gt_norm) <= 200:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                expr_p = sp.sympify(pred_norm.replace("^", "**"))
+                expr_g = sp.sympify(gt_norm.replace("^", "**"))
             if sp.simplify(expr_p - expr_g) == 0:
                 return True
         except Exception:
@@ -217,21 +223,24 @@ def verify_math(
     Combines built-in normalization/numeric/sympy equivalence with `math_verify` (when installed).
     Returns: (reward, parsed_pred, is_correct, has_format).
     """
-    parsed_pred, has_format = extract_predicted_answer(response)
-    pred_norm = normalize_math_answer(parsed_pred)
-    gt_norm = normalize_math_answer(ground_truth)
-    is_correct = _answers_equivalent(pred_norm, gt_norm)
+    try:
+        parsed_pred, has_format = extract_predicted_answer(response)
+        pred_norm = normalize_math_answer(parsed_pred)
+        gt_norm = normalize_math_answer(ground_truth)
+        is_correct = _answers_equivalent(pred_norm, gt_norm)
 
-    if not is_correct and HAVE_MATH_VERIFY and parsed_pred is not None:
-        mv_ok = _mv_raw(parsed_pred, str(ground_truth))
-        if mv_ok:
-            is_correct = True
+        if not is_correct and HAVE_MATH_VERIFY and parsed_pred is not None:
+            mv_ok = _mv_raw(parsed_pred, str(ground_truth))
+            if mv_ok:
+                is_correct = True
 
-    if not is_correct and not has_format:
-        num = _extract_last_number(response)
-        if num is not None and _answers_equivalent(normalize_math_answer(num), gt_norm):
-            is_correct = True
-            parsed_pred = num
+        if not is_correct and not has_format:
+            num = _extract_last_number(response)
+            if num is not None and _answers_equivalent(normalize_math_answer(num), gt_norm):
+                is_correct = True
+                parsed_pred = num
 
-    reward = 1.0 if is_correct else (float(format_reward) if has_format else 0.0)
-    return reward, parsed_pred, is_correct, has_format
+        reward = 1.0 if is_correct else (float(format_reward) if has_format else 0.0)
+        return reward, parsed_pred, is_correct, has_format
+    except Exception:
+        return 0.0, None, False, False

@@ -56,3 +56,28 @@ def test_ebg_parity_math_cases():
     assert normalize_math_answer(r"90^{\circ}") == "90"
     assert normalize_math_answer("1,2") == "1,2"
     assert normalize_math_answer("1,234,567") == "1234567"
+
+
+def test_huge_number_and_malformed_strings_do_not_crash():
+    import warnings
+
+    huge_int = "1" + "0" * 400
+    huge_frac = huge_int + "/3"
+
+    # Huge integers/fractions must not raise OverflowError in float() or Fraction comparison
+    reward_diff, _, ok_diff, _ = verify_math(rf"\boxed{{{huge_int}}}", "42")
+    assert ok_diff is False and reward_diff == 0.0
+
+    reward_frac, _, ok_frac, _ = verify_math(rf"\boxed{{{huge_frac}}}", "42")
+    assert ok_frac is False and reward_frac == 0.0
+
+    # Exact string match still succeeds even for huge numbers
+    reward_same, _, ok_same, _ = verify_math(rf"\boxed{{{huge_int}}}", huge_int)
+    assert ok_same is True and reward_same == 1.0
+
+    # Malformed expression like {1}(2) must not trigger uncaught SyntaxWarning or crash
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error", SyntaxWarning)
+        reward_bad, _, ok_bad, has_fmt = verify_math(r"\boxed{{1}(2)}", "42")
+    assert ok_bad is False and reward_bad == 0.0 and has_fmt is True
+    assert len(caught) == 0

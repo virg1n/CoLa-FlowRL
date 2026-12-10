@@ -7,7 +7,7 @@ set -euo pipefail
 # Usage:
 #   bash scripts/launch_4gpu_v2.sh --smoke
 #   bash scripts/launch_4gpu_v2.sh --status
-#   bash scripts/launch_4gpu_v2.sh [--bg] [/path/to/Nemotron-Labs-Sigma-3B-instruct]
+#   bash scripts/launch_4gpu_v2.sh [--bg] [--resume] [/path/to/Nemotron-Labs-Sigma-3B-instruct]
 #   touch runs/STOP
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +25,7 @@ mkdir -p "${RUNS_DIR}/logs"
 BG_MODE=""
 ARG_MODEL=""
 SMOKE_MODE=""
+RESUME_MODE=""
 
 for arg in "$@"; do
   case "$arg" in
@@ -37,6 +38,9 @@ for arg in "$@"; do
       ;;
     --bg)
       BG_MODE=1
+      ;;
+    --resume)
+      RESUME_MODE=1
       ;;
     *)
       ARG_MODEL="$arg"
@@ -132,10 +136,26 @@ for gpu_id in 0 1 2 3; do
   exp_name="$(basename "${cfg}" .yaml)"
   log_file="${RUNS_DIR}/logs/${exp_name}_gpu${gpu_id}.log"
 
+  extra_args=()
+  if [[ -n "${RESUME_MODE}" ]]; then
+    run_dir="${RUNS_DIR}/${exp_name}"
+    ckpt="$(ls -1 "${run_dir}"/ckpt_step_*.pt 2>/dev/null | sort | tail -n 1 || true)"
+    if [[ -z "${ckpt}" && -f "${run_dir}/best_adapter.pt" ]]; then
+      ckpt="${run_dir}/best_adapter.pt"
+    fi
+    if [[ -n "${ckpt}" ]]; then
+      echo "[GPU ${gpu_id}] Resuming ${exp_name} from ${ckpt}"
+      extra_args+=(--resume "${ckpt}")
+    else
+      echo "[GPU ${gpu_id}] No checkpoint found for ${exp_name}; starting from scratch"
+    fi
+  fi
+
   echo "[GPU ${gpu_id}] Starting ${exp_name} -> ${log_file}"
   CUDA_VISIBLE_DEVICES="${gpu_id}" nohup "${SELECTED_PY}" -u scripts/train.py \
     --config "${cfg}" \
     --model_path "${MODEL_PATH}" \
+    "${extra_args[@]}" \
     > "${log_file}" 2>&1 &
 
   pid=$!
