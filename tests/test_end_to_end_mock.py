@@ -787,3 +787,77 @@ def test_math_l45_initial_full_eval_active_steps_and_compare(tmp_path: Path):
     assert v1_row["act_kl"] == pytest.approx(0.01)
     table = format_table(rows)
     assert "ActKL" in table and "Full@1" in table
+
+
+@pytest.mark.parametrize(
+    "v3_cfg_name",
+    [
+        "v3_exp0_seq_awr_kl.yaml",
+        "v3_exp1_block_awr_nokl.yaml",
+        "v3_exp2_block_awr_kl_critic.yaml",
+        "v3_exp3_block_nft_kl_strong.yaml",
+    ],
+)
+def test_v3_configs_load_cleanly(v3_cfg_name: str):
+    cfg = load_config(ROOT / "configs" / v3_cfg_name)
+    assert cfg.data.dataset == "math_l45"
+    assert cfg.eval.initial_eval_mode == "full"
+    assert cfg.train.prompts_per_step == 4
+
+    if v3_cfg_name == "v3_exp0_seq_awr_kl.yaml":
+        assert cfg.branching.enabled is False
+        assert cfg.loss.objective == "awr"
+        assert cfg.loss.cat_kl_coef == pytest.approx(0.03)
+        assert cfg.train.lr == pytest.approx(2.5e-5)
+    elif v3_cfg_name == "v3_exp1_block_awr_nokl.yaml":
+        assert cfg.branching.enabled is True
+        assert cfg.loss.objective == "awr"
+        assert cfg.loss.cat_kl_coef == pytest.approx(0.0)
+        assert cfg.train.lr == pytest.approx(2.5e-5)
+    elif v3_cfg_name == "v3_exp2_block_awr_kl_critic.yaml":
+        assert cfg.branching.enabled is True
+        assert cfg.branching.uncertainty_metric == "critic"
+        assert cfg.critic.enabled is True
+        assert cfg.loss.objective == "awr"
+        assert cfg.loss.cat_kl_coef == pytest.approx(0.03)
+    elif v3_cfg_name == "v3_exp3_block_nft_kl_strong.yaml":
+        assert cfg.branching.enabled is True
+        assert cfg.loss.objective == "diffusion_nft"
+        assert cfg.loss.beta == pytest.approx(2.0)
+        assert cfg.train.lr == pytest.approx(2.0e-4)
+        assert cfg.loss.cat_kl_coef == pytest.approx(0.03)
+
+
+def test_v3_block_awr_critic_end_to_end(tmp_path: Path):
+    import json
+
+    cfg = load_config(ROOT / "configs" / "v3_exp2_block_awr_kl_critic.yaml")
+    cfg.model.device = "cpu"
+    cfg.model.dtype = "float32"
+    cfg.lora.r = 4
+    cfg.lora.alpha = 8.0
+    cfg.rollout.max_new_tokens = 16
+    cfg.rollout.block_length = 8
+    cfg.rollout.steps = 2
+    cfg.rollout.guidance_scale = 1.0
+    cfg.branching.root_group_size = 2
+    cfg.branching.branch_width = 2
+    cfg.branching.skip_zero_variance = False
+    cfg.loss.num_train_timesteps_per_block = 2
+    cfg.train.total_steps = 1
+    cfg.train.prompts_per_step = 1
+    cfg.eval.run_initial_eval = False
+    cfg.critic.hidden_dim = 32
+    cfg.storage.output_dir = str(tmp_path / "runs" / "v3_exp2_block_awr_kl_critic")
+    cfg.storage.runs_root_dir = str(tmp_path / "runs")
+
+    adapter = _build_tiny_adapter(stream_gated=True)
+    items = [PromptItem(prompt_id="p1", question="What is 2+2?", ground_truth="4")]
+    trainer = CDLMTrainer(cfg=cfg, adapter=adapter, train_items=items, eval_items=items)
+    trainer.train()
+
+    run_dir = Path(cfg.storage.output_dir)
+    tr_rows = [json.loads(line) for line in (run_dir / "train_metrics.jsonl").read_text().splitlines() if line.strip()]
+    assert len(tr_rows) == 1
+    assert tr_rows[0]["loss_critic"] > 0.0
+    assert math.isfinite(tr_rows[0]["loss_rl"])
