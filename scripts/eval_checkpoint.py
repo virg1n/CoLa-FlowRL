@@ -23,11 +23,17 @@ def main() -> None:
     parser.add_argument("--config", type=str, required=True, help="Experiment YAML config")
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to LoRA .pt checkpoint (omit for base model)")
     parser.add_argument("--model_path", type=str, default=None, help="Override model path")
+    parser.add_argument("--dataset", type=str, default=None, help="Override data.dataset (e.g., gsm8k, mbpp, math_l45)")
+    parser.add_argument("--override", type=str, action="append", default=[], help="Additional dot-path config overrides")
     parser.add_argument("--num_samples", type=int, default=None, help="Number of eval problems (default: full_eval_num_samples)")
     parser.add_argument("--output_dir", type=str, default=None, help="Optional dir to log eval_metrics.jsonl")
     args = parser.parse_args()
 
-    overrides = [f"model.path={args.model_path}"] if args.model_path else []
+    overrides = list(args.override)
+    if args.model_path:
+        overrides.append(f"model.path={args.model_path}")
+    if args.dataset:
+        overrides.append(f"data.dataset={args.dataset}")
     cfg = load_config(args.config, overrides=overrides)
     adapter = load_sigma_model(cfg.model, cfg.lora)
 
