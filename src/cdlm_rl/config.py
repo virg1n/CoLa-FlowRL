@@ -114,7 +114,7 @@ class CriticConfig:
 
 @dataclass
 class DataConfig:
-    dataset: str = "math_l35"  # "math_l45", "math_l35", "gsm8k", "math", "mbpp", or "jsonl"
+    dataset: str = "math_l35"  # "math_l45", "math_l35", "gsm8k", "math", "mbpp", "mbpp_full", "humaneval", or "jsonl"
     cache_dir: str = "data"
     ebg_data_dir: Optional[str] = None
     train_path: Optional[str] = None

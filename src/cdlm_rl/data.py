@@ -215,23 +215,78 @@ def _load_or_cache_hf_dataset(
     elif name == "mbpp":
         ds = load_dataset("google-research-datasets/mbpp", "sanitized")
         for ex in ds["train"]:
+            tlist = list(ex["test_list"])
             train_rows.append(
                 {
                     "prompt_id": f"mbpp_train_{ex['task_id']}",
                     "question": ex["prompt"],
-                    "ground_truth": list(ex["test_list"]),
+                    "ground_truth": tlist,
                     "task_type": "code",
-                    "extra": {"test_imports": ex.get("test_imports", [])},
+                    "extra": {
+                        "test_imports": ex.get("test_imports", []),
+                        "example_test": tlist[0] if tlist else "",
+                    },
                 }
             )
         for ex in ds["test"]:
+            tlist = list(ex["test_list"])
             eval_rows.append(
                 {
                     "prompt_id": f"mbpp_test_{ex['task_id']}",
                     "question": ex["prompt"],
-                    "ground_truth": list(ex["test_list"]),
+                    "ground_truth": tlist,
                     "task_type": "code",
-                    "extra": {"test_imports": ex.get("test_imports", [])},
+                    "extra": {
+                        "test_imports": ex.get("test_imports", []),
+                        "example_test": tlist[0] if tlist else "",
+                    },
+                }
+            )
+    elif name == "mbpp_full":
+        ds = load_dataset("google-research-datasets/mbpp", "full")
+        for ex in list(ds["train"]) + list(ds["validation"]):
+            tlist = list(ex["test_list"])
+            setup_code = ex.get("test_setup_code") or ""
+            train_rows.append(
+                {
+                    "prompt_id": f"mbpp_full_train_{ex['task_id']}",
+                    "question": ex["text"],
+                    "ground_truth": tlist,
+                    "task_type": "code",
+                    "extra": {
+                        "test_imports": [setup_code] if setup_code else [],
+                        "example_test": tlist[0] if tlist else "",
+                    },
+                }
+            )
+        for ex in ds["test"]:
+            tlist = list(ex["test_list"])
+            setup_code = ex.get("test_setup_code") or ""
+            eval_rows.append(
+                {
+                    "prompt_id": f"mbpp_full_test_{ex['task_id']}",
+                    "question": ex["text"],
+                    "ground_truth": tlist,
+                    "task_type": "code",
+                    "extra": {
+                        "test_imports": [setup_code] if setup_code else [],
+                        "example_test": tlist[0] if tlist else "",
+                    },
+                }
+            )
+    elif name == "humaneval":
+        ds = load_dataset("openai/openai_humaneval", split="test")
+        for ex in ds:
+            eval_rows.append(
+                {
+                    "prompt_id": ex["task_id"],
+                    "question": ex["prompt"],
+                    "ground_truth": [ex["test"], f"check({ex['entry_point']})"],
+                    "task_type": "code",
+                    "extra": {
+                        "humaneval_prompt": ex["prompt"],
+                        "entry_point": ex["entry_point"],
+                    },
                 }
             )
     else:
@@ -272,21 +327,48 @@ def format_prompt_text(
     """Format a prompt for Sigma-3B-instruct or base Sigma-3B."""
     if item.task_type == "code":
         if adapter.has_chat_template:
-            user_msg = (
-                "Write a Python function to solve the following problem. "
-                "Provide clean Python code inside ```python ... ```.\n\n"
-                f"{item.question}"
-            )
+            if item.extra.get("entry_point"):
+                user_msg = (
+                    "Complete the following Python function. "
+                    "Provide the complete Python function inside ```python ... ```.\n\n"
+                    f"```python\n{item.question}\n```"
+                )
+            else:
+                example_test = item.extra.get("example_test") or (
+                    item.ground_truth[0]
+                    if isinstance(item.ground_truth, list) and item.ground_truth
+                    else ""
+                )
+                if example_test:
+                    user_msg = (
+                        "Write a Python function to solve the following problem. "
+                        f"Your code should pass this test:\n{example_test}\n\n"
+                        f"Problem: {item.question}\n"
+                        "Provide clean Python code inside ```python ... ```."
+                    )
+                else:
+                    user_msg = (
+                        "Write a Python function to solve the following problem. "
+                        "Provide clean Python code inside ```python ... ```.\n\n"
+                        f"{item.question}"
+                    )
             history = [
                 {"role": "system", "content": ""},
                 {"role": "user", "content": user_msg},
             ]
-            return adapter.tokenizer.apply_chat_template(
-                history,
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=enable_thinking,
-            )
+            try:
+                return adapter.tokenizer.apply_chat_template(
+                    history,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
+            except TypeError:
+                return adapter.tokenizer.apply_chat_template(
+                    history,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
         return f'"""{item.question}"""\n'
 
     user_msg = f"{item.question}\n{MATH_SUFFIX}"
@@ -336,10 +418,14 @@ def make_verifier_fn(
 ) -> Callable[[str, Any], Tuple[float, Optional[str], bool, bool]]:
     if item.task_type == "code":
         imports = "\n".join(item.extra.get("test_imports", []))
+        entry_point = item.extra.get("entry_point")
+        humaneval_prompt = item.extra.get("humaneval_prompt")
         return lambda text, gt: verify_code(
             text,
             test_cases=gt,
             prompt_prefix=imports,
             format_reward=format_reward,
+            entry_point=entry_point,
+            humaneval_prompt=humaneval_prompt,
         )
     return lambda text, gt: verify_math(text, gt, format_reward=format_reward)

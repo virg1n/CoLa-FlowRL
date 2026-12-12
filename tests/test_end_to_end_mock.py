@@ -990,3 +990,70 @@ def test_v4_adakl_ema_full_lora_rft_and_wall_cap(tmp_path: Path):
     summary = t4.train()
     assert summary["final_step"] < cfg4.train.total_steps
     assert (Path(cfg4.storage.output_dir) / "final_adapter.pt").exists()
+
+
+def test_v5_code_configs_and_verifiers():
+    from cdlm_rl.data import format_prompt_text, make_verifier_fn
+
+    v5_cfgs = [
+        "v5_code_exp0_seq_awr_adakl_ema.yaml",
+        "v5_code_exp1_block_awr_adakl_ema.yaml",
+        "v5_code_exp2_seq_nft_adakl_ema.yaml",
+        "v5_code_exp3_seq_rft_adakl_ema.yaml",
+    ]
+    for name in v5_cfgs:
+        cfg = load_config(ROOT / "configs" / name)
+        assert cfg.data.dataset == "mbpp_full"
+        assert cfg.train.max_wall_time_hours == pytest.approx(9.0)
+        assert cfg.rollout.max_new_tokens == 512
+        assert cfg.loss.adaptive_kl is True
+        assert cfg.lora.eval_ema_decay == pytest.approx(0.95)
+        if "exp1" in name:
+            assert cfg.branching.enabled is True
+            assert cfg.loss.objective == "awr"
+        elif "exp2" in name:
+            assert cfg.branching.enabled is False
+            assert cfg.loss.objective == "diffusion_nft"
+            assert cfg.loss.beta == pytest.approx(2.0)
+        elif "exp3" in name:
+            assert cfg.loss.objective == "rft"
+            assert cfg.branching.skip_zero_variance is False
+        else:
+            assert cfg.branching.enabled is False
+            assert cfg.loss.objective == "awr"
+
+    adapter = _build_tiny_adapter(stream_gated=True)
+
+    # MBPP prompt includes example test assertion and verifies python fence
+    mbpp_item = PromptItem(
+        prompt_id="mbpp_full_test_1",
+        question="Write a python function to add two numbers.",
+        ground_truth=["assert add_nums(2, 3) == 5", "assert add_nums(-1, 1) == 0"],
+        task_type="code",
+        extra={"test_imports": [], "example_test": "assert add_nums(2, 3) == 5"},
+    )
+    mbpp_prompt = format_prompt_text(mbpp_item, adapter, enable_thinking=False)
+    assert "assert add_nums(2, 3) == 5" in mbpp_prompt
+    v_mbpp = make_verifier_fn(mbpp_item, format_reward=0.0)
+    r_ok, _, ok_mbpp, fmt_mbpp = v_mbpp("```python\ndef add_nums(a, b):\n    return a + b\n```", mbpp_item.ground_truth)
+    assert ok_mbpp is True and r_ok == 1.0 and fmt_mbpp is True
+    r_bad, _, bad_mbpp, _ = v_mbpp("```py\ndef add_nums(a, b):\n    return a - b\n```", mbpp_item.ground_truth)
+    assert bad_mbpp is False and r_bad == 0.0
+
+    # HumanEval prompt + verifier works for both full-function and body-only completions with imports
+    he_prompt = "from typing import List\n\ndef sum_two(nums: List[int]) -> int:\n    \"\"\"Return sum of two numbers.\"\"\"\n"
+    he_test = "def check(candidate):\n    assert candidate([2, 3]) == 5\n    assert candidate([0, 1]) == 1\n"
+    he_item = PromptItem(
+        prompt_id="HumanEval/0",
+        question=he_prompt,
+        ground_truth=[he_test, "check(sum_two)"],
+        task_type="code",
+        extra={"humaneval_prompt": he_prompt, "entry_point": "sum_two"},
+    )
+    v_he = make_verifier_fn(he_item, format_reward=0.0)
+    _, _, ok_full, _ = v_he("```python\ndef sum_two(nums: List[int]) -> int:\n    return nums[0] + nums[1]\n```", he_item.ground_truth)
+    assert ok_full is True
+    _, _, ok_body, _ = v_he("    return nums[0] + nums[1]", he_item.ground_truth)
+    assert ok_body is True
+    _, _, ok_multi_body, _ = v_he("    total = nums[0] + nums[1]\n    return total", he_item.ground_truth)
+    assert ok_multi_body is True
