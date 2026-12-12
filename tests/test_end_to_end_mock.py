@@ -861,3 +861,132 @@ def test_v3_block_awr_critic_end_to_end(tmp_path: Path):
     assert len(tr_rows) == 1
     assert tr_rows[0]["loss_critic"] > 0.0
     assert math.isfinite(tr_rows[0]["loss_rl"])
+
+
+@pytest.mark.parametrize(
+    "v4_cfg_name",
+    [
+        "v4_exp0_seq_awr_adakl_ema.yaml",
+        "v4_exp1_block_awr_adakl_ema.yaml",
+        "v4_exp2_full_lora_awr_kl.yaml",
+        "v4_exp3_seq_rft_kl.yaml",
+    ],
+)
+def test_v4_configs_load_cleanly(v4_cfg_name: str):
+    cfg = load_config(ROOT / "configs" / v4_cfg_name)
+    assert cfg.data.dataset == "math_l45"
+    assert cfg.eval.initial_eval_mode == "full"
+    assert cfg.train.max_wall_time_hours == pytest.approx(10.0)
+    assert cfg.loss.adaptive_kl is True
+    assert cfg.lora.eval_ema_decay == pytest.approx(0.95)
+
+    if v4_cfg_name == "v4_exp0_seq_awr_adakl_ema.yaml":
+        assert cfg.lora.stream_gated is True
+        assert cfg.branching.enabled is False
+        assert cfg.loss.objective == "awr"
+    elif v4_cfg_name == "v4_exp1_block_awr_adakl_ema.yaml":
+        assert cfg.lora.stream_gated is True
+        assert cfg.branching.enabled is True
+        assert cfg.branching.root_group_size == 6
+        assert cfg.branching.root_loss_weight == pytest.approx(1.0)
+        assert cfg.branching.block_discount == pytest.approx(0.7)
+        assert cfg.loss.objective == "awr"
+    elif v4_cfg_name == "v4_exp2_full_lora_awr_kl.yaml":
+        assert cfg.lora.stream_gated is False
+        assert cfg.branching.enabled is False
+        assert cfg.loss.objective == "awr"
+    elif v4_cfg_name == "v4_exp3_seq_rft_kl.yaml":
+        assert cfg.lora.stream_gated is True
+        assert cfg.loss.objective == "rft"
+        assert cfg.branching.skip_zero_variance is False
+
+
+def test_v4_adakl_ema_full_lora_rft_and_wall_cap(tmp_path: Path):
+    import json
+    import cdlm_rl.trainer as trainer_mod
+    from cdlm_rl.lora import iter_lora_modules
+
+    def _shrink(cfg):
+        cfg.model.device = "cpu"
+        cfg.model.dtype = "float32"
+        cfg.lora.r = 4
+        cfg.lora.alpha = 8.0
+        cfg.rollout.max_new_tokens = 16
+        cfg.rollout.block_length = 8
+        cfg.rollout.steps = 2
+        cfg.rollout.guidance_scale = 1.0
+        cfg.branching.group_size = 2
+        cfg.branching.root_group_size = 2
+        cfg.branching.branch_width = 2
+        cfg.branching.skip_zero_variance = False
+        cfg.loss.num_train_timesteps_per_block = 2
+        cfg.train.total_steps = 1
+        cfg.train.prompts_per_step = 1
+        cfg.eval.run_initial_eval = True
+        cfg.eval.fast_eval_every_steps = 1
+        cfg.eval.fast_eval_num_samples = 1
+        cfg.eval.full_eval_num_samples = 1
+        cfg.eval.eval_batch_size = 1
+        return cfg
+
+    items = [PromptItem(prompt_id="p1", question="What is 2+2?", ground_truth="4")]
+
+    # 1) Adaptive KL + Eval EMA + best_adapter/final_adapter saved from EMA
+    cfg0 = _shrink(load_config(ROOT / "configs" / "v4_exp0_seq_awr_adakl_ema.yaml"))
+    cfg0.loss.cat_kl_coef = 0.1
+    cfg0.loss.kl_coef_min = 0.01
+    cfg0.eval.full_eval_every_steps = 1
+    cfg0.storage.output_dir = str(tmp_path / "runs" / "v4_exp0")
+    cfg0.storage.runs_root_dir = str(tmp_path / "runs")
+    t0 = CDLMTrainer(cfg=cfg0, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+    t0.train()
+    assert t0.current_cat_kl_coef != pytest.approx(0.1)
+    assert any(float(m.ema_lora_B.abs().sum().item()) > 0.0 for _, m in iter_lora_modules(t0.adapter.model))
+    best_meta = torch.load(Path(cfg0.storage.output_dir) / "best_adapter.pt", map_location="cpu", weights_only=False)["metadata"]
+    assert best_meta["eval_adapter"] == "ema"
+    final_meta = torch.load(Path(cfg0.storage.output_dir) / "final_adapter.pt", map_location="cpu", weights_only=False)["metadata"]
+    assert final_meta["eval_adapter"] == "ema"
+
+    # 2) Full LoRA (stream_gated=False) with separate frozen ref_full_cache
+    cfg2 = _shrink(load_config(ROOT / "configs" / "v4_exp2_full_lora_awr_kl.yaml"))
+    cfg2.eval.run_initial_eval = False
+    cfg2.storage.output_dir = str(tmp_path / "runs" / "v4_exp2")
+    cfg2.storage.runs_root_dir = str(tmp_path / "runs")
+    t2 = CDLMTrainer(cfg=cfg2, adapter=_build_tiny_adapter(stream_gated=False), train_items=items, eval_items=items)
+    t2.train()
+    r2 = json.loads((Path(cfg2.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+    assert r2["active_steps"] == 1 and math.isfinite(r2["loss_rl"]) and math.isfinite(r2["loss_cat_kl"])
+
+    # 3) RFT filters negative trajectories (reward < 0.5) and keeps only positives
+    cfg3 = _shrink(load_config(ROOT / "configs" / "v4_exp3_seq_rft_kl.yaml"))
+    cfg3.eval.run_initial_eval = False
+    cfg3.storage.output_dir = str(tmp_path / "runs" / "v4_exp3")
+    cfg3.storage.runs_root_dir = str(tmp_path / "runs")
+    t3 = CDLMTrainer(cfg=cfg3, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+    orig_mk = trainer_mod.make_verifier_fn
+    calls = {"n": 0}
+    def _half_pass_verifier(item, format_reward=0.0):
+        def _fn(text, gt):
+            calls["n"] += 1
+            ok = (calls["n"] % 2 == 1)
+            return (1.0 if ok else 0.0), "4", ok, True
+        return _fn
+    try:
+        trainer_mod.make_verifier_fn = _half_pass_verifier
+        samples_rft, _, _, pass_rft = t3._collect_step_samples(0)
+        assert pass_rft == pytest.approx(0.5)
+        assert len(samples_rft) > 0 and all(s.reward >= 0.5 for s in samples_rft)
+    finally:
+        trainer_mod.make_verifier_fn = orig_mk
+
+    # 4) max_wall_time_hours stops gracefully well before total_steps and writes final_adapter.pt
+    cfg4 = _shrink(load_config(ROOT / "configs" / "v4_exp0_seq_awr_adakl_ema.yaml"))
+    cfg4.train.total_steps = 10
+    cfg4.train.max_wall_time_hours = 1e-6  # ~3.6ms: triggers immediately or right after step 1 (~0.1s)
+    cfg4.eval.run_initial_eval = False
+    cfg4.storage.output_dir = str(tmp_path / "runs" / "v4_cap")
+    cfg4.storage.runs_root_dir = str(tmp_path / "runs")
+    t4 = CDLMTrainer(cfg=cfg4, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+    summary = t4.train()
+    assert summary["final_step"] < cfg4.train.total_steps
+    assert (Path(cfg4.storage.output_dir) / "final_adapter.pt").exists()

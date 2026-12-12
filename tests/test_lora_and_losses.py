@@ -4,12 +4,21 @@ import torch
 import torch.nn as nn
 
 from cdlm_rl.config import LoRAConfig
-from cdlm_rl.lora import LoRAController, StreamGatedLoRALinear, inject_stream_gated_lora, sync_old_adapter
+from cdlm_rl.lora import (
+    LoRAController,
+    StreamGatedLoRALinear,
+    inject_stream_gated_lora,
+    load_lora_checkpoint,
+    save_lora_checkpoint,
+    sync_ema_adapter,
+    sync_old_adapter,
+)
 from cdlm_rl.losses import (
     build_post_eos_mask,
     compute_awr_loss,
     compute_categorical_kl,
     compute_diffusion_nft_loss,
+    compute_rft_loss,
 )
 
 
@@ -173,3 +182,61 @@ def test_advantage_zero_sum_and_length_invariance():
     pos_mass = sum(s.sample_weight * s.advantage for s in s_win)
     neg_mass = sum(s.sample_weight * s.advantage for s in s_lose)
     assert abs(pos_mass + neg_mass) < 1e-6
+
+
+def test_rft_loss_filters_negatives():
+    torch.manual_seed(7)
+    x_th = torch.randn(2, 5, 16, requires_grad=True)
+    x_0 = torch.randn(2, 5, 16)
+
+    loss_zero = compute_rft_loss(x_th, x_0, torch.tensor([0.0, 0.0]))
+    assert float(loss_zero.item()) == 0.0
+    loss_zero.backward()
+    assert x_th.grad is not None and float(x_th.grad.abs().sum().item()) == 0.0
+
+    x_th.grad.zero_()
+    loss_pos = compute_rft_loss(x_th, x_0, torch.tensor([1.0, 0.0]))
+    assert float(loss_pos.item()) > 0.0
+    loss_pos.backward()
+    assert float(x_th.grad[0].abs().sum().item()) > 0.0
+    assert float(x_th.grad[1].abs().sum().item()) == 0.0
+
+
+def test_eval_ema_sync_and_checkpoint_roundtrip(tmp_path):
+    class Dummy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Module()
+            self.encoder.layers = nn.ModuleList([nn.Module()])
+            self.encoder.layers[0].q_proj = nn.Linear(8, 8, bias=False)
+
+    m = Dummy()
+    ctrl = inject_stream_gated_lora(m, LoRAConfig(r=2, alpha=4.0, target_modules=["q_proj"]))
+    q = m.encoder.layers[0].q_proj
+    with torch.no_grad():
+        q.lora_B.fill_(2.0)
+        q.old_lora_B.fill_(0.5)
+
+    sync_ema_adapter(m, ema_decay=0.95, step_count=1)
+    assert float(q.ema_lora_B.abs().sum().item()) > 0.0
+    assert not torch.allclose(q.ema_lora_B, q.lora_B)
+
+    x = torch.randn(1, 3, 8)
+    with ctrl.use("ema", "noisy"):
+        out_ema = m.encoder.layers[0].q_proj(x)
+    with ctrl.use("policy", "noisy"):
+        out_pol = m.encoder.layers[0].q_proj(x)
+    assert not torch.allclose(out_ema, out_pol)
+
+    ckpt_path = tmp_path / "ema.pt"
+    save_lora_checkpoint(ckpt_path, m, source="ema", include_ema=True, metadata={"eval_adapter": "ema"})
+
+    m2 = Dummy()
+    inject_stream_gated_lora(m2, LoRAConfig(r=2, alpha=4.0, target_modules=["q_proj"]))
+    meta = load_lora_checkpoint(ckpt_path, m2)
+    assert meta["eval_adapter"] == "ema"
+    assert torch.allclose(
+        m2.encoder.layers[0].q_proj.lora_B,
+        q.ema_lora_B.to(torch.bfloat16).float(),
+        atol=1e-2,
+    )

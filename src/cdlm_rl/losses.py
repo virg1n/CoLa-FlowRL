@@ -130,6 +130,23 @@ def compute_awr_loss(
     return _masked_mean(loss_tok * w_t, token_mask)
 
 
+def compute_rft_loss(
+    x_theta: torch.Tensor,
+    x_0: torch.Tensor,
+    reward: torch.Tensor,
+    token_mask: Optional[torch.Tensor] = None,
+    time_weight: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Rejection Sampling Fine-Tuning (RFT) denoising loss on positive (reward >= 0.5) samples."""
+    x_th = x_theta.float()
+    target = x_0.detach().float()
+    pos_mask = (reward.detach().float() >= 0.5).to(dtype=x_th.dtype)
+    w_pos = _broadcast_sample_scalar(pos_mask, x_th[..., 0])
+    loss_tok = w_pos * (x_th - target).pow(2).sum(dim=-1)
+    w_t = _broadcast_sample_scalar(time_weight, loss_tok)
+    return _masked_mean(loss_tok * w_t, token_mask)
+
+
 def compute_categorical_kl(
     logits_theta: torch.Tensor,
     logits_ref: torch.Tensor,

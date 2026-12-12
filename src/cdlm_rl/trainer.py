@@ -22,6 +22,7 @@ from .lora import (
     load_lora_checkpoint,
     lora_parameters,
     save_lora_checkpoint,
+    sync_ema_adapter,
     sync_old_adapter,
 )
 from .losses import (
@@ -29,6 +30,7 @@ from .losses import (
     compute_categorical_kl,
     compute_diffusion_nft_loss,
     compute_l2_anchor,
+    compute_rft_loss,
     compute_time_weight,
 )
 from .rollout import (
@@ -186,6 +188,8 @@ def _compute_block_loss(
     critic: Optional[ContextualBlockCritic],
     weight_norm: float,
     reuse_policy_as_old: bool = False,
+    ref_prefix_cache: Optional[SigmaKVCache] = None,
+    cat_kl_coef_override: Optional[float] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Compute scaled loss for one block sample across M selected denoising timesteps."""
     device = adapter.device
@@ -244,12 +248,19 @@ def _compute_block_loss(
                 return_hidden=False,
             )
             old_cond_mean = old_out.cond_mean
-        need_ref = cfg.loss.cat_kl_coef > 0.0 or cfg.loss.l2_ref_coef > 0.0
-        ref_out = (
-            adapter.denoise_block(
+        eff_cat_kl = (
+            cfg.loss.cat_kl_coef
+            if cat_kl_coef_override is None
+            else float(cat_kl_coef_override)
+        )
+        need_ref = eff_cat_kl > 0.0 or cfg.loss.l2_ref_coef > 0.0
+        if need_ref:
+            ref_cache_src = ref_prefix_cache if ref_prefix_cache is not None else prefix_cache
+            ref_cache_m = ref_cache_src.repeat_interleave(m)
+            ref_out = adapter.denoise_block(
                 z=z_m,
                 gamma_t=gamma_m,
-                cache=cache_m,
+                cache=ref_cache_m,
                 key_valid=key_valid_m,
                 block_position_ids=pos_ids_m,
                 embedding_matrix=embedding_matrix,
@@ -259,9 +270,8 @@ def _compute_block_loss(
                 compute_mean=True,
                 return_hidden=False,
             )
-            if need_ref
-            else None
-        )
+        else:
+            ref_out = None
 
     x_0 = embedding_matrix[sample.block_token_ids.to(device)].unsqueeze(0).expand(m, -1, -1)
     mask_m = sample.valid_mask.to(device=device, dtype=torch.float32).unsqueeze(0).expand(m, -1)
@@ -295,6 +305,19 @@ def _compute_block_loss(
             delta_norm_val = float(
                 (policy_out.cond_mean - old_cond_mean).pow(2).sum(dim=-1).sqrt().mean().item()
             )
+    elif cfg.loss.objective == "rft":
+        rew_m = torch.full((m,), float(sample.reward), device=device, dtype=torch.float32)
+        loss_rl = compute_rft_loss(
+            x_theta=policy_out.cond_mean,
+            x_0=x_0,
+            reward=rew_m,
+            token_mask=mask_m,
+            time_weight=t_weight,
+        )
+        with torch.no_grad():
+            delta_norm_val = float(
+                (policy_out.cond_mean - old_cond_mean).pow(2).sum(dim=-1).sqrt().mean().item()
+            )
     else:
         raise ValueError(f"Unknown loss.objective '{cfg.loss.objective}'")
 
@@ -303,9 +326,9 @@ def _compute_block_loss(
     l2_ref_val = 0.0
     critic_val = 0.0
 
-    if ref_out is not None and cfg.loss.cat_kl_coef > 0.0:
+    if ref_out is not None and eff_cat_kl > 0.0:
         loss_kl = compute_categorical_kl(policy_out.logits, ref_out.logits, token_mask=mask_m)
-        total_loss = total_loss + cfg.loss.cat_kl_coef * loss_kl
+        total_loss = total_loss + eff_cat_kl * loss_kl
         cat_kl_val = float(loss_kl.item())
 
     if ref_out is not None and cfg.loss.l2_ref_coef > 0.0:
@@ -395,6 +418,7 @@ class CDLMTrainer:
         self.cum_rollout_tokens = 0
         self.cum_rollout_blocks = 0
         self.cum_rollout_nfe = 0
+        self.current_cat_kl_coef = float(cfg.loss.cat_kl_coef)
         self.step0_per_id: Optional[Dict[str, bool]] = None
 
     def resume(self, ckpt_path: Path) -> None:
@@ -406,6 +430,7 @@ class CDLMTrainer:
         self.cum_rollout_tokens = int(meta.get("cum_rollout_tokens", 0))
         self.cum_rollout_blocks = int(meta.get("cum_rollout_blocks", 0))
         self.cum_rollout_nfe = int(meta.get("cum_rollout_nfe", 0))
+        self.current_cat_kl_coef = float(meta.get("cat_kl_coef", self.current_cat_kl_coef))
         for _ in range(self.start_step):
             self.scheduler.step()
 
@@ -415,6 +440,8 @@ class CDLMTrainer:
             if mode == "full"
             else self.cfg.eval.fast_eval_num_samples
         )
+        use_ema = self.cfg.lora.eval_ema_decay > 0.0 and self.active_steps > 0
+        eval_adapter = "ema" if use_ema else "policy"
         per_id_capture: Dict[str, bool] = {}
         metrics = evaluate_model(
             adapter=self.adapter,
@@ -429,7 +456,7 @@ class CDLMTrainer:
             step=step,
             wall_time_sec=wall_time_sec,
             output_dir=self.output_dir,
-            active_adapter="policy",
+            active_adapter=eval_adapter,
             baseline_per_id=self.step0_per_id,
             out_per_id=per_id_capture,
         )
@@ -453,6 +480,7 @@ class CDLMTrainer:
                 self.output_dir / "best_adapter.pt",
                 self.adapter.model,
                 critic=self.critic,
+                source=eval_adapter,
                 metadata={
                     "step": step,
                     "active_steps": self.active_steps,
@@ -461,6 +489,8 @@ class CDLMTrainer:
                     "cum_rollout_tokens": self.cum_rollout_tokens,
                     "cum_rollout_blocks": self.cum_rollout_blocks,
                     "cum_rollout_nfe": self.cum_rollout_nfe,
+                    "cat_kl_coef": self.current_cat_kl_coef,
+                    "eval_adapter": eval_adapter,
                 },
             )
         return metrics
@@ -532,6 +562,9 @@ class CDLMTrainer:
             agg_stats.total_groups += st.total_groups
             rewards.extend(t.reward for t in trajs)
             correct_flags.extend(t.is_correct for t in trajs)
+
+        if self.cfg.loss.objective == "rft":
+            all_samples = [s for s in all_samples if s.reward >= 0.5]
 
         mean_reward = sum(rewards) / max(len(rewards), 1)
         pass_rate = sum(int(c) for c in correct_flags) / max(len(correct_flags), 1)
@@ -613,11 +646,31 @@ class CDLMTrainer:
                     active_adapter="policy",
                 )
 
+                need_ref = self.current_cat_kl_coef > 0.0 or self.cfg.loss.l2_ref_coef > 0.0
+                ref_full_cache: Optional[SigmaKVCache] = None
+                if require_clean_grad and need_ref:
+                    ref_full_cache = self.adapter.new_cache()
+                    with torch.no_grad():
+                        self.adapter.encode_clean(
+                            token_ids=full_clean.unsqueeze(0),
+                            start=0,
+                            position_ids=clean_pos,
+                            key_valid=clean_valid,
+                            cache=ref_full_cache,
+                            require_grad=False,
+                            active_adapter=None,
+                        )
+
                 if require_clean_grad:
                     traj_loss: Optional[torch.Tensor] = None
                     for s in traj_samples:
                         p_len = int(s.prompt_ids.numel() + s.prefix_gen_ids.numel())
                         p_cache = full_cache.slice_prefix(p_len)
+                        ref_p_cache = (
+                            ref_full_cache.slice_prefix(p_len)
+                            if ref_full_cache is not None
+                            else None
+                        )
                         p_valid = clean_valid[:, :p_len]
                         loss_b, m_b = _compute_block_loss(
                             sample=s,
@@ -631,6 +684,8 @@ class CDLMTrainer:
                             critic=self.critic,
                             weight_norm=total_weight_sum,
                             reuse_policy_as_old=reuse_old,
+                            ref_prefix_cache=ref_p_cache,
+                            cat_kl_coef_override=self.current_cat_kl_coef,
                         )
                         traj_loss = loss_b if traj_loss is None else (traj_loss + loss_b)
                         for k, v in m_b.items():
@@ -654,6 +709,8 @@ class CDLMTrainer:
                             critic=self.critic,
                             weight_norm=total_weight_sum,
                             reuse_policy_as_old=reuse_old,
+                            ref_prefix_cache=None,
+                            cat_kl_coef_override=self.current_cat_kl_coef,
                         )
                         loss_b.backward()
                         for k, v in m_b.items():
@@ -703,6 +760,15 @@ class CDLMTrainer:
             if any(sp.exists() for sp in stop_paths):
                 print(f"[{self.cfg.name}] STOP file detected at step {last_completed_step}; exiting gracefully.")
                 break
+            if (
+                self.cfg.train.max_wall_time_hours > 0.0
+                and (time.time() - wall_start) >= float(self.cfg.train.max_wall_time_hours) * 3600.0
+            ):
+                print(
+                    f"[{self.cfg.name}] Reached max_wall_time_hours={self.cfg.train.max_wall_time_hours:.2f} "
+                    f"at step {last_completed_step}; exiting gracefully."
+                )
+                break
             step_start = time.time()
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
@@ -718,6 +784,24 @@ class CDLMTrainer:
             opt_metrics = self._optimize_step(samples)
             if samples:
                 self.active_steps += 1
+                if self.cfg.lora.eval_ema_decay > 0.0:
+                    sync_ema_adapter(
+                        self.adapter.model,
+                        ema_decay=self.cfg.lora.eval_ema_decay,
+                        step_count=self.active_steps,
+                    )
+                if self.cfg.loss.adaptive_kl:
+                    act_kl = float(opt_metrics["loss_cat_kl"])
+                    target_kl = max(float(self.cfg.loss.target_kl), 1e-6)
+                    rate = max(float(self.cfg.loss.kl_adapt_rate), 1.01)
+                    if act_kl > 1.2 * target_kl:
+                        self.current_cat_kl_coef = min(
+                            float(self.cfg.loss.kl_coef_max), self.current_cat_kl_coef * rate
+                        )
+                    elif act_kl < 0.8 * target_kl:
+                        self.current_cat_kl_coef = max(
+                            float(self.cfg.loss.kl_coef_min), self.current_cat_kl_coef / rate
+                        )
 
             step_time = time.time() - step_start
             wall_time = time.time() - wall_start
@@ -745,6 +829,7 @@ class CDLMTrainer:
                 "loss_critic": round(opt_metrics["loss_critic"], 6),
                 "delta_x_norm": round(opt_metrics["delta_x_norm"], 6),
                 "grad_norm": round(opt_metrics["grad_norm"], 4),
+                "cat_kl_coef": round(self.current_cat_kl_coef, 5),
                 "lr": self.optimizer.param_groups[0]["lr"],
                 "cum_rollout_tokens": self.cum_rollout_tokens,
                 "cum_rollout_blocks": self.cum_rollout_blocks,
@@ -756,10 +841,11 @@ class CDLMTrainer:
                 f.write(json.dumps(row) + "\n")
 
             if step % max(1, int(self.cfg.train.log_every_steps)) == 0:
+                kl_c_str = f" kl_c={self.current_cat_kl_coef:.3f}" if self.cfg.loss.adaptive_kl else ""
                 print(
                     f"[{self.cfg.name}] step={step}/{self.cfg.train.total_steps} "
                     f"r={mean_reward:.3f} pass={pass_rate:.3f} "
-                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f} "
+                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f}{kl_c_str} "
                     f"toks={self.cum_rollout_tokens} dt={step_time:.1f}s"
                 )
 
@@ -804,6 +890,7 @@ class CDLMTrainer:
                     self.output_dir / f"ckpt_step_{step:06d}.pt",
                     self.adapter.model,
                     critic=self.critic,
+                    include_ema=(self.cfg.lora.eval_ema_decay > 0.0),
                     metadata={
                         "step": step,
                         "active_steps": self.active_steps,
@@ -812,6 +899,7 @@ class CDLMTrainer:
                         "cum_rollout_tokens": self.cum_rollout_tokens,
                         "cum_rollout_blocks": self.cum_rollout_blocks,
                         "cum_rollout_nfe": self.cum_rollout_nfe,
+                        "cat_kl_coef": self.current_cat_kl_coef,
                     },
                 )
                 _prune_run_checkpoints(
@@ -837,10 +925,14 @@ class CDLMTrainer:
                 f"[{self.cfg.name}] Final eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
             )
 
+        final_source = (
+            "ema" if (self.cfg.lora.eval_ema_decay > 0.0 and self.active_steps > 0) else "policy"
+        )
         save_lora_checkpoint(
             self.output_dir / "final_adapter.pt",
             self.adapter.model,
             critic=self.critic,
+            source=final_source,
             metadata={
                 "step": last_completed_step,
                 "active_steps": self.active_steps,
@@ -849,6 +941,8 @@ class CDLMTrainer:
                 "cum_rollout_tokens": self.cum_rollout_tokens,
                 "cum_rollout_blocks": self.cum_rollout_blocks,
                 "cum_rollout_nfe": self.cum_rollout_nfe,
+                "cat_kl_coef": self.current_cat_kl_coef,
+                "eval_adapter": final_source,
             },
         )
         enforce_disk_budget(

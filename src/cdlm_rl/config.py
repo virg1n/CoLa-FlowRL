@@ -40,6 +40,7 @@ class LoRAConfig:
     )
     stream_gated: bool = True
     ema_decay: float = 0.5  # DiffusionNFT EMA for pi_old (0.0 = exact snapshot sync)
+    eval_ema_decay: float = 0.0  # EMA decay for smoothed eval/best weights (0.0 = disabled)
 
 
 @dataclass
@@ -81,12 +82,17 @@ class BranchingConfig:
 
 @dataclass
 class LossConfig:
-    objective: str = "diffusion_nft"  # "diffusion_nft" or "awr"
+    objective: str = "diffusion_nft"  # "diffusion_nft", "awr", or "rft"
     beta: float = 1.0  # DiffusionNFT beta
     awr_tau: float = 0.5
     awr_clip_min: float = 0.05
     awr_clip_max: float = 5.0
     cat_kl_coef: float = 0.03
+    adaptive_kl: bool = False
+    target_kl: float = 0.12
+    kl_coef_min: float = 0.01
+    kl_coef_max: float = 2.0
+    kl_adapt_rate: float = 1.15
     l2_ref_coef: float = 0.05
     time_weight_mode: str = "uniform"  # "uniform", "min_snr", "sigmoid"
     timestep_mode: str = "hybrid"  # "trajectory", "forward", "hybrid"
@@ -122,6 +128,7 @@ class DataConfig:
 class TrainConfig:
     seed: int = 42
     total_steps: int = 1000
+    max_wall_time_hours: float = 0.0  # 0.0 = unlimited; gracefully stops and runs final eval when reached
     prompts_per_step: int = 2
     num_epochs: int = 1
     lr: float = 2e-5

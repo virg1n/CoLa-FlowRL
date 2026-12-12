@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from .config import LoRAConfig
 
-AdapterName = Optional[Literal["policy", "old"]]
+AdapterName = Optional[Literal["policy", "old", "ema"]]
 StreamMode = Literal["clean", "noisy"]
 
 
@@ -90,6 +90,15 @@ class StreamGatedLoRALinear(nn.Module):
             "old_lora_B",
             torch.zeros(out_features, self.r, device=device, dtype=torch.float32),
         )
+        # Smoothed EMA weights for evaluation / best checkpointing.
+        self.register_buffer(
+            "ema_lora_A",
+            self.lora_A.detach().clone(),
+        )
+        self.register_buffer(
+            "ema_lora_B",
+            torch.zeros(out_features, self.r, device=device, dtype=torch.float32),
+        )
 
     def sync_old(self, ema_decay: float = 0.0) -> None:
         with torch.no_grad():
@@ -99,6 +108,16 @@ class StreamGatedLoRALinear(nn.Module):
             else:
                 self.old_lora_A.mul_(ema_decay).add_(self.lora_A.detach(), alpha=1.0 - ema_decay)
                 self.old_lora_B.mul_(ema_decay).add_(self.lora_B.detach(), alpha=1.0 - ema_decay)
+
+    def sync_ema(self, ema_decay: float, step_count: int = 1) -> None:
+        eff_decay = min(float(ema_decay), (1.0 + max(1, int(step_count))) / (10.0 + max(1, int(step_count))))
+        with torch.no_grad():
+            if ema_decay <= 0.0:
+                self.ema_lora_A.copy_(self.lora_A.detach())
+                self.ema_lora_B.copy_(self.lora_B.detach())
+            else:
+                self.ema_lora_A.mul_(eff_decay).add_(self.lora_A.detach(), alpha=1.0 - eff_decay)
+                self.ema_lora_B.mul_(eff_decay).add_(self.lora_B.detach(), alpha=1.0 - eff_decay)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base_layer(x)
@@ -116,6 +135,10 @@ class StreamGatedLoRALinear(nn.Module):
         if adapter == "old":
             h = F.linear(x, self.old_lora_A.to(dt))
             delta = F.linear(h, self.old_lora_B.to(dt)) * self.scaling
+            return base_out + delta
+        if adapter == "ema":
+            h = F.linear(x, self.ema_lora_A.to(dt))
+            delta = F.linear(h, self.ema_lora_B.to(dt)) * self.scaling
             return base_out + delta
 
         raise ValueError(f"Unknown adapter '{adapter}'")
@@ -194,18 +217,30 @@ def sync_old_adapter(model: nn.Module, ema_decay: float = 0.0) -> None:
         module.sync_old(ema_decay=ema_decay)
 
 
+def sync_ema_adapter(model: nn.Module, ema_decay: float, step_count: int = 1) -> None:
+    for _, module in iter_lora_modules(model):
+        module.sync_ema(ema_decay=ema_decay, step_count=step_count)
+
+
 def get_lora_state_dict(
     model: nn.Module,
     dtype: torch.dtype = torch.bfloat16,
     include_old: bool = False,
+    source: Literal["policy", "ema"] = "policy",
+    include_ema: bool = False,
 ) -> Dict[str, torch.Tensor]:
     state: Dict[str, torch.Tensor] = {}
     for name, module in iter_lora_modules(model):
-        state[f"{name}.lora_A"] = module.lora_A.detach().cpu().to(dtype)
-        state[f"{name}.lora_B"] = module.lora_B.detach().cpu().to(dtype)
+        src_a = module.ema_lora_A if source == "ema" else module.lora_A
+        src_b = module.ema_lora_B if source == "ema" else module.lora_B
+        state[f"{name}.lora_A"] = src_a.detach().cpu().to(dtype)
+        state[f"{name}.lora_B"] = src_b.detach().cpu().to(dtype)
         if include_old:
             state[f"{name}.old_lora_A"] = module.old_lora_A.detach().cpu().to(dtype)
             state[f"{name}.old_lora_B"] = module.old_lora_B.detach().cpu().to(dtype)
+        if include_ema:
+            state[f"{name}.ema_lora_A"] = module.ema_lora_A.detach().cpu().to(dtype)
+            state[f"{name}.ema_lora_B"] = module.ema_lora_B.detach().cpu().to(dtype)
     return state
 
 
@@ -229,6 +264,14 @@ def load_lora_state_dict(
                 module.old_lora_B.copy_(state[okb].to(device=module.old_lora_B.device, dtype=torch.float32))
             elif sync_old_if_missing:
                 module.sync_old(ema_decay=0.0)
+            eka = f"{name}.ema_lora_A"
+            ekb = f"{name}.ema_lora_B"
+            if eka in state and ekb in state:
+                module.ema_lora_A.copy_(state[eka].to(device=module.ema_lora_A.device, dtype=torch.float32))
+                module.ema_lora_B.copy_(state[ekb].to(device=module.ema_lora_B.device, dtype=torch.float32))
+            else:
+                module.ema_lora_A.copy_(module.lora_A.detach())
+                module.ema_lora_B.copy_(module.lora_B.detach())
 
 
 def save_lora_checkpoint(
@@ -237,12 +280,20 @@ def save_lora_checkpoint(
     critic: Optional[nn.Module] = None,
     metadata: Optional[Dict[str, Any]] = None,
     include_old: bool = False,
+    source: Literal["policy", "ema"] = "policy",
+    include_ema: bool = False,
 ) -> Path:
     """Save compact LoRA-only checkpoint (~49MB in bf16 for Sigma-3B r=16)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
-        "lora": get_lora_state_dict(model, dtype=torch.bfloat16, include_old=include_old),
+        "lora": get_lora_state_dict(
+            model,
+            dtype=torch.bfloat16,
+            include_old=include_old,
+            source=source,
+            include_ema=include_ema,
+        ),
         "metadata": metadata or {},
     }
     if critic is not None:
