@@ -28,8 +28,11 @@ from .lora import (
 from .losses import (
     compute_awr_loss,
     compute_categorical_kl,
+    compute_diffusion_dpo_rft_loss,
     compute_diffusion_nft_loss,
+    compute_dual_space_per_row,
     compute_l2_anchor,
+    compute_masked_ce_per_row,
     compute_rft_loss,
     compute_time_weight,
 )
@@ -354,6 +357,257 @@ def _compute_block_loss(
     return scaled_loss, metrics
 
 
+def _build_contrastive_block_pairs(
+    samples: List[TrainingBlockSample],
+    max_pairs_per_group: int,
+    rng: random.Random,
+) -> List[Tuple[TrainingBlockSample, TrainingBlockSample, float]]:
+    """Build (winner_block, loser_block, pair_weight) pairs per rollout or branch group."""
+    by_group: Dict[int, Dict[int, List[TrainingBlockSample]]] = defaultdict(lambda: defaultdict(list))
+    for s in samples:
+        by_group[int(s.group_id)][int(s.traj_id)].append(s)
+
+    pairs: List[Tuple[TrainingBlockSample, TrainingBlockSample, float]] = []
+    for _, trajs_dict in by_group.items():
+        pos_trajs: List[List[TrainingBlockSample]] = []
+        neg_trajs: List[List[TrainingBlockSample]] = []
+        for _, blk_list in trajs_dict.items():
+            blk_list.sort(key=lambda b: b.block_idx)
+            if blk_list[0].reward >= 0.5:
+                pos_trajs.append(blk_list)
+            else:
+                neg_trajs.append(blk_list)
+        if not pos_trajs or not neg_trajs:
+            continue
+
+        # Prefer cleanly EOS-terminated, concise winning trajectories and concise negatives.
+        pos_trajs.sort(key=lambda bl: (0 if bl[0].is_finished_eos else 1, bl[0].traj_len))
+        neg_trajs.sort(key=lambda bl: bl[0].traj_len)
+
+        n_traj_pairs = min(max(1, int(max_pairs_per_group)), max(len(pos_trajs), len(neg_trajs)))
+        for p_idx in range(n_traj_pairs):
+            p_blks = pos_trajs[p_idx % len(pos_trajs)]
+            n_blks = neg_trajs[p_idx % len(neg_trajs)]
+            if p_blks[0].is_branch:
+                # Always anchor on the shared-prefix split block b*, plus up to 2 downstream blocks.
+                k_take = min(3, len(p_blks))
+                chosen_pos = list(range(k_take))
+                for bp in chosen_pos:
+                    bn = min(bp, len(n_blks) - 1)
+                    sp, sn = p_blks[bp], n_blks[bn]
+                    pw = 0.5 * (float(sp.sample_weight) + float(sn.sample_weight))
+                    pairs.append((sp, sn, pw))
+            else:
+                k_take = min(3, max(len(p_blks), len(n_blks)))
+                if len(p_blks) <= k_take:
+                    chosen_pos = list(range(len(p_blks)))
+                else:
+                    chosen_pos = rng.sample(range(len(p_blks)), k=k_take)
+                for bp in chosen_pos:
+                    bn = min(bp, len(n_blks) - 1) if rng.random() < 0.6 else rng.randrange(len(n_blks))
+                    sp, sn = p_blks[bp], n_blks[bn]
+                    pw = 0.5 * (float(sp.sample_weight) + float(sn.sample_weight))
+                    pairs.append((sp, sn, pw))
+    return pairs
+
+
+def _compute_dpo_pair_loss(
+    s_pos: TrainingBlockSample,
+    s_neg: TrainingBlockSample,
+    adapter: SigmaAdapter,
+    cfg: ExperimentConfig,
+    cache_pos: SigmaKVCache,
+    valid_pos: torch.Tensor,
+    cache_neg: SigmaKVCache,
+    valid_neg: torch.Tensor,
+    embedding_matrix: torch.Tensor,
+    gamma_grid: torch.Tensor,
+    rng: random.Random,
+    weight_norm: float,
+    pair_weight: float,
+    ref_cache_pos: Optional[SigmaKVCache] = None,
+    ref_cache_neg: Optional[SigmaKVCache] = None,
+    cat_kl_coef_override: Optional[float] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Compute Rao-Blackwellized shared-noise Diffusion-DPO+RFT (or Dual-Space) loss on one pair."""
+    device = adapter.device
+    ed = int(adapter.config.embed_dim)
+    block_len = int(s_pos.block_token_ids.numel())
+    m = max(1, int(cfg.loss.num_train_timesteps_per_block))
+
+    n_grid = max(1, int(gamma_grid.numel()) - 1)
+    split = max(1, n_grid // 4)
+    late_prob = float(cfg.loss.late_timestep_prob)
+    t_indices: List[int] = []
+    for _ in range(m):
+        if n_grid <= 2 or rng.random() < late_prob:
+            idx = rng.randrange(split, n_grid + 1) if n_grid > 2 else rng.randrange(0, n_grid + 1)
+        else:
+            idx = rng.randrange(0, split)
+        t_indices.append(idx)
+    gamma_m = gamma_grid[t_indices]
+
+    p_len_pos = int(s_pos.prompt_ids.numel() + s_pos.prefix_gen_ids.numel())
+    p_len_neg = int(s_neg.prompt_ids.numel() + s_neg.prefix_gen_ids.numel())
+    pos_ids_pos = (p_len_pos + torch.arange(block_len, device=device, dtype=torch.long)).unsqueeze(0).expand(m, block_len)
+    pos_ids_neg = (p_len_neg + torch.arange(block_len, device=device, dtype=torch.long)).unsqueeze(0).expand(m, block_len)
+
+    tgt_pos = s_pos.block_token_ids.to(device).unsqueeze(0).expand(m, -1)
+    tgt_neg = s_neg.block_token_ids.to(device).unsqueeze(0).expand(m, -1)
+    mask_pos = s_pos.valid_mask.to(device=device, dtype=torch.float32).unsqueeze(0).expand(m, -1)
+    mask_neg = s_neg.valid_mask.to(device=device, dtype=torch.float32).unsqueeze(0).expand(m, -1)
+    x0_pos = embedding_matrix[s_pos.block_token_ids.to(device)].unsqueeze(0).expand(m, -1, -1)
+    x0_neg = embedding_matrix[s_neg.block_token_ids.to(device)].unsqueeze(0).expand(m, -1, -1)
+
+    eps_m = torch.randn(m, block_len, ed, device=device, dtype=torch.float64)
+    alpha_m = torch.sigmoid(-gamma_m).sqrt().view(m, 1, 1)
+    sigma_m = torch.sigmoid(gamma_m).sqrt().view(m, 1, 1)
+    z_pos_m = (alpha_m * x0_pos.double() + sigma_m * eps_m).float()
+    z_neg_m = (alpha_m * x0_neg.double() + sigma_m * eps_m).float()
+    # Zero self-conditioning avoids EOS poisoning from frozen distill-nfe8 estimates (EBG Table 3).
+    sc_m = torch.zeros(m, block_len, ed, device=device, dtype=torch.float32)
+
+    c_pos_m = cache_pos.repeat_interleave(m)
+    v_pos_m = valid_pos.repeat_interleave(m, dim=0)
+    c_neg_m = cache_neg.repeat_interleave(m)
+    v_neg_m = valid_neg.repeat_interleave(m, dim=0)
+
+    pol_pos = adapter.denoise_block(
+        z=z_pos_m,
+        gamma_t=gamma_m,
+        cache=c_pos_m,
+        key_valid=v_pos_m,
+        block_position_ids=pos_ids_pos,
+        embedding_matrix=embedding_matrix,
+        x_selfcond=sc_m,
+        guidance_scale=cfg.loss.train_guidance_scale,
+        active_adapter="policy",
+        compute_mean=True,
+        return_hidden=False,
+    )
+    pol_neg = adapter.denoise_block(
+        z=z_neg_m,
+        gamma_t=gamma_m,
+        cache=c_neg_m,
+        key_valid=v_neg_m,
+        block_position_ids=pos_ids_neg,
+        embedding_matrix=embedding_matrix,
+        x_selfcond=sc_m,
+        guidance_scale=cfg.loss.train_guidance_scale,
+        active_adapter="policy",
+        compute_mean=True,
+        return_hidden=False,
+    )
+
+    with torch.no_grad():
+        rc_pos_m = (ref_cache_pos if ref_cache_pos is not None else cache_pos).repeat_interleave(m)
+        rc_neg_m = (ref_cache_neg if ref_cache_neg is not None else cache_neg).repeat_interleave(m)
+        ref_pos = adapter.denoise_block(
+            z=z_pos_m,
+            gamma_t=gamma_m,
+            cache=rc_pos_m,
+            key_valid=v_pos_m,
+            block_position_ids=pos_ids_pos,
+            embedding_matrix=embedding_matrix,
+            x_selfcond=sc_m,
+            guidance_scale=cfg.loss.train_guidance_scale,
+            active_adapter=None,
+            compute_mean=True,
+            return_hidden=False,
+        )
+        ref_neg = adapter.denoise_block(
+            z=z_neg_m,
+            gamma_t=gamma_m,
+            cache=rc_neg_m,
+            key_valid=v_neg_m,
+            block_position_ids=pos_ids_neg,
+            embedding_matrix=embedding_matrix,
+            x_selfcond=sc_m,
+            guidance_scale=cfg.loss.train_guidance_scale,
+            active_adapter=None,
+            compute_mean=True,
+            return_hidden=False,
+        )
+
+    if cfg.loss.objective == "dual_dpo_rft":
+        l_pos_pol = compute_dual_space_per_row(
+            pol_pos.logits, pol_pos.cond_mean, tgt_pos, x0_pos, gamma_m,
+            token_mask=mask_pos,
+            dual_l2_weight=cfg.loss.dual_l2_weight,
+            dual_ce_weight=cfg.loss.dual_ce_weight,
+        )
+        l_pos_ref = compute_dual_space_per_row(
+            ref_pos.logits, ref_pos.cond_mean, tgt_pos, x0_pos, gamma_m,
+            token_mask=mask_pos,
+            dual_l2_weight=cfg.loss.dual_l2_weight,
+            dual_ce_weight=cfg.loss.dual_ce_weight,
+        )
+        l_neg_pol = compute_dual_space_per_row(
+            pol_neg.logits, pol_neg.cond_mean, tgt_neg, x0_neg, gamma_m,
+            token_mask=mask_neg,
+            dual_l2_weight=cfg.loss.dual_l2_weight,
+            dual_ce_weight=cfg.loss.dual_ce_weight,
+        )
+        l_neg_ref = compute_dual_space_per_row(
+            ref_neg.logits, ref_neg.cond_mean, tgt_neg, x0_neg, gamma_m,
+            token_mask=mask_neg,
+            dual_l2_weight=cfg.loss.dual_l2_weight,
+            dual_ce_weight=cfg.loss.dual_ce_weight,
+        )
+    elif cfg.loss.objective == "dpo_rft":
+        l_pos_pol = compute_masked_ce_per_row(pol_pos.logits, tgt_pos, token_mask=mask_pos)
+        l_pos_ref = compute_masked_ce_per_row(ref_pos.logits, tgt_pos, token_mask=mask_pos)
+        l_neg_pol = compute_masked_ce_per_row(pol_neg.logits, tgt_neg, token_mask=mask_neg)
+        l_neg_ref = compute_masked_ce_per_row(ref_neg.logits, tgt_neg, token_mask=mask_neg)
+    else:
+        raise ValueError(f"Expected dpo_rft/dual_dpo_rft, got '{cfg.loss.objective}'")
+
+    loss_rl, _, _ = compute_diffusion_dpo_rft_loss(
+        l_pos_pol, l_pos_ref, l_neg_pol, l_neg_ref,
+        beta=cfg.loss.beta,
+        rft_weight=cfg.loss.rft_weight,
+    )
+
+    eff_cat_kl = (
+        cfg.loss.cat_kl_coef
+        if cat_kl_coef_override is None
+        else float(cat_kl_coef_override)
+    )
+    total_loss = loss_rl
+    cat_kl_val = 0.0
+    l2_ref_val = 0.0
+
+    if eff_cat_kl > 0.0:
+        kl_pos = compute_categorical_kl(pol_pos.logits, ref_pos.logits, token_mask=mask_pos)
+        kl_neg = compute_categorical_kl(pol_neg.logits, ref_neg.logits, token_mask=mask_neg)
+        loss_kl = 0.5 * (kl_pos + kl_neg)
+        total_loss = total_loss + eff_cat_kl * loss_kl
+        cat_kl_val = float(loss_kl.item())
+
+    if cfg.loss.l2_ref_coef > 0.0:
+        l2_pos = compute_l2_anchor(pol_pos.cond_mean, ref_pos.cond_mean, token_mask=mask_pos)
+        l2_neg = compute_l2_anchor(pol_neg.cond_mean, ref_neg.cond_mean, token_mask=mask_neg)
+        loss_l2 = 0.5 * (l2_pos + l2_neg)
+        total_loss = total_loss + cfg.loss.l2_ref_coef * loss_l2
+        l2_ref_val = float(loss_l2.item())
+
+    scale = float(pair_weight) / max(weight_norm, 1e-8)
+    scaled_loss = total_loss * scale
+    with torch.no_grad():
+        dx = 0.5 * (
+            (pol_pos.cond_mean - ref_pos.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
+            + (pol_neg.cond_mean - ref_neg.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
+        )
+    metrics = {
+        "loss_rl": float(loss_rl.item()) * scale,
+        "loss_cat_kl": cat_kl_val * scale,
+        "loss_l2_ref": l2_ref_val * scale,
+        "loss_critic": 0.0,
+        "delta_x_norm": float(dx.item()) * scale,
+    }
+    return scaled_loss, metrics
+
+
 class CDLMTrainer:
     """Coordinator for rollouts, DiffusionNFT updates, periodic evals, and <10GB storage."""
 
@@ -570,7 +824,154 @@ class CDLMTrainer:
         pass_rate = sum(int(c) for c in correct_flags) / max(len(correct_flags), 1)
         return all_samples, agg_stats, mean_reward, pass_rate
 
+    def _optimize_dpo_step(self, samples: List[TrainingBlockSample]) -> Dict[str, float]:
+        pairs = _build_contrastive_block_pairs(
+            samples=samples,
+            max_pairs_per_group=self.cfg.loss.max_pairs_per_group,
+            rng=self.rng,
+        )
+        if not pairs:
+            return {
+                "loss_rl": 0.0,
+                "loss_cat_kl": 0.0,
+                "loss_l2_ref": 0.0,
+                "loss_critic": 0.0,
+                "delta_x_norm": 0.0,
+                "grad_norm": 0.0,
+                "did_update": 0.0,
+            }
+
+        self.adapter.model.train()
+        device = self.adapter.device
+        embedding_matrix = self.adapter.embedding_matrix()
+        steps_contract = int(self.adapter.native_nfe or self.cfg.rollout.steps)
+        gamma_grid = self.adapter.get_gamma_grid(
+            steps=steps_contract,
+            time_schedule=self.cfg.rollout.time_schedule,
+            sampling_gamma_bounds=self.cfg.rollout.sampling_gamma_bounds,
+            time_rho=self.cfg.rollout.time_rho,
+            device=device,
+        )
+
+        # Group longest prefix per participating traj_id so each clean trajectory prefix is encoded once.
+        needed_trajs: Dict[int, TrainingBlockSample] = {}
+        for sp, sn, _ in pairs:
+            for s in (sp, sn):
+                prev = needed_trajs.get(s.traj_id)
+                if prev is None or int(s.prefix_gen_ids.numel()) > int(prev.prefix_gen_ids.numel()):
+                    needed_trajs[s.traj_id] = s
+
+        total_weight_sum = sum(pw for _, _, pw in pairs)
+        accum_metrics = {
+            "loss_rl": 0.0,
+            "loss_cat_kl": 0.0,
+            "loss_l2_ref": 0.0,
+            "loss_critic": 0.0,
+            "delta_x_norm": 0.0,
+        }
+        all_trainable = list(lora_parameters(self.adapter.model))
+        if self.critic is not None:
+            all_trainable.extend(list(self.critic.parameters()))
+
+        grad_norm_val = 0.0
+        require_clean_grad = not self.adapter.controller.stream_gated
+        for _ in range(max(1, int(self.cfg.train.num_epochs))):
+            self.optimizer.zero_grad(set_to_none=True)
+            traj_caches: Dict[int, Tuple[SigmaKVCache, torch.Tensor]] = {}
+            ref_caches: Dict[int, SigmaKVCache] = {}
+
+            for tid, last_s in needed_trajs.items():
+                full_clean = (
+                    torch.cat([last_s.prompt_ids, last_s.prefix_gen_ids], dim=0)
+                    if last_s.prefix_gen_ids.numel() > 0
+                    else last_s.prompt_ids
+                ).to(device=device, dtype=torch.long)
+                clean_len = int(full_clean.numel())
+                clean_valid = torch.ones(1, clean_len, dtype=torch.bool, device=device)
+                clean_pos = torch.arange(clean_len, device=device, dtype=torch.long).unsqueeze(0)
+                fc = self.adapter.new_cache()
+                self.adapter.encode_clean(
+                    token_ids=full_clean.unsqueeze(0),
+                    start=0,
+                    position_ids=clean_pos,
+                    key_valid=clean_valid,
+                    cache=fc,
+                    require_grad=require_clean_grad,
+                    active_adapter="policy",
+                )
+                traj_caches[tid] = (fc, clean_valid)
+                if require_clean_grad:
+                    rc = self.adapter.new_cache()
+                    with torch.no_grad():
+                        self.adapter.encode_clean(
+                            token_ids=full_clean.unsqueeze(0),
+                            start=0,
+                            position_ids=clean_pos,
+                            key_valid=clean_valid,
+                            cache=rc,
+                            require_grad=False,
+                            active_adapter=None,
+                        )
+                    ref_caches[tid] = rc
+
+            acc_clean_loss: Optional[torch.Tensor] = None
+            for sp, sn, pw in pairs:
+                fc_pos, val_pos = traj_caches[sp.traj_id]
+                fc_neg, val_neg = traj_caches[sn.traj_id]
+                plen_pos = int(sp.prompt_ids.numel() + sp.prefix_gen_ids.numel())
+                plen_neg = int(sn.prompt_ids.numel() + sn.prefix_gen_ids.numel())
+                loss_p, m_p = _compute_dpo_pair_loss(
+                    s_pos=sp,
+                    s_neg=sn,
+                    adapter=self.adapter,
+                    cfg=self.cfg,
+                    cache_pos=fc_pos.slice_prefix(plen_pos),
+                    valid_pos=val_pos[:, :plen_pos],
+                    cache_neg=fc_neg.slice_prefix(plen_neg),
+                    valid_neg=val_neg[:, :plen_neg],
+                    embedding_matrix=embedding_matrix,
+                    gamma_grid=gamma_grid,
+                    rng=self.rng,
+                    weight_norm=total_weight_sum,
+                    pair_weight=pw,
+                    ref_cache_pos=(
+                        ref_caches[sp.traj_id].slice_prefix(plen_pos)
+                        if sp.traj_id in ref_caches
+                        else None
+                    ),
+                    ref_cache_neg=(
+                        ref_caches[sn.traj_id].slice_prefix(plen_neg)
+                        if sn.traj_id in ref_caches
+                        else None
+                    ),
+                    cat_kl_coef_override=self.current_cat_kl_coef,
+                )
+                for k, v in m_p.items():
+                    accum_metrics[k] += v
+                if require_clean_grad:
+                    acc_clean_loss = loss_p if acc_clean_loss is None else (acc_clean_loss + loss_p)
+                else:
+                    loss_p.backward()
+
+            if require_clean_grad and acc_clean_loss is not None:
+                acc_clean_loss.backward()
+
+            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
+                all_trainable, max_norm=float(self.cfg.train.max_grad_norm)
+            )
+            grad_norm_val = float(grad_norm_tensor.item())
+            self.optimizer.step()
+
+        self.scheduler.step()
+        num_epochs = max(1, int(self.cfg.train.num_epochs))
+        out = {k: v / num_epochs for k, v in accum_metrics.items()}
+        out["grad_norm"] = grad_norm_val
+        out["did_update"] = 1.0
+        return out
+
     def _optimize_step(self, samples: List[TrainingBlockSample]) -> Dict[str, float]:
+        if self.cfg.loss.objective in ("dpo_rft", "dual_dpo_rft"):
+            return self._optimize_dpo_step(samples)
         if not samples:
             return {
                 "loss_rl": 0.0,
@@ -579,6 +980,7 @@ class CDLMTrainer:
                 "loss_critic": 0.0,
                 "delta_x_norm": 0.0,
                 "grad_norm": 0.0,
+                "did_update": 0.0,
             }
 
         self.adapter.model.train()
@@ -782,7 +1184,8 @@ class CDLMTrainer:
             self.cum_rollout_nfe += stats.rollout_nfe
 
             opt_metrics = self._optimize_step(samples)
-            if samples:
+            did_update = opt_metrics.get("did_update", 1.0 if samples else 0.0) > 0.0
+            if did_update:
                 self.active_steps += 1
                 if self.cfg.lora.eval_ema_decay > 0.0:
                     sync_ema_adapter(

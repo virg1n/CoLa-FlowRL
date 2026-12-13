@@ -1057,3 +1057,115 @@ def test_v5_code_configs_and_verifiers():
     assert ok_body is True
     _, _, ok_multi_body, _ = v_he("    total = nums[0] + nums[1]\n    return total", he_item.ground_truth)
     assert ok_multi_body is True
+
+
+@pytest.mark.parametrize(
+    "v6_cfg_name",
+    [
+        "v6_exp0_seq_dual_dpo_adakl_ema.yaml",
+        "v6_exp1_block_dual_dpo_adakl_ema.yaml",
+        "v6_exp2_seq_ce_dpo_adakl_ema.yaml",
+        "v6_exp3_nfe8_dual_dpo_adakl_ema.yaml",
+    ],
+)
+def test_v6_configs_load_cleanly(v6_cfg_name: str):
+    cfg = load_config(ROOT / "configs" / v6_cfg_name)
+    assert cfg.data.dataset == "math_l45"
+    assert cfg.train.max_wall_time_hours == pytest.approx(10.0)
+    assert cfg.loss.adaptive_kl is True
+    assert cfg.lora.eval_ema_decay == pytest.approx(0.95)
+    assert cfg.lora.stream_gated is True
+
+    if v6_cfg_name == "v6_exp0_seq_dual_dpo_adakl_ema.yaml":
+        assert cfg.branching.enabled is False
+        assert cfg.loss.objective == "dual_dpo_rft"
+    elif v6_cfg_name == "v6_exp1_block_dual_dpo_adakl_ema.yaml":
+        assert cfg.branching.enabled is True
+        assert cfg.branching.root_group_size == 6
+        assert cfg.loss.objective == "dual_dpo_rft"
+    elif v6_cfg_name == "v6_exp2_seq_ce_dpo_adakl_ema.yaml":
+        assert cfg.branching.enabled is False
+        assert cfg.loss.objective == "dpo_rft"
+    elif v6_cfg_name == "v6_exp3_nfe8_dual_dpo_adakl_ema.yaml":
+        assert cfg.rollout.sampler == "fresh_x0"
+        assert cfg.rollout.steps == 8
+        assert cfg.loss.objective == "dual_dpo_rft"
+        assert cfg.loss.target_kl == pytest.approx(0.15)
+
+
+def test_v6_dual_dpo_and_shared_prefix_branching_end_to_end(tmp_path: Path):
+    import json
+    import cdlm_rl.trainer as trainer_mod
+    from cdlm_rl.lora import iter_lora_modules
+    from cdlm_rl.trainer import _build_contrastive_block_pairs
+
+    def _shrink(cfg):
+        cfg.model.device = "cpu"
+        cfg.model.dtype = "float32"
+        cfg.lora.r = 4
+        cfg.lora.alpha = 8.0
+        cfg.rollout.max_new_tokens = 16
+        cfg.rollout.block_length = 8
+        cfg.rollout.steps = 2
+        cfg.rollout.guidance_scale = 1.0
+        cfg.branching.group_size = 4
+        cfg.branching.root_group_size = 2
+        cfg.branching.branch_width = 2
+        cfg.branching.skip_zero_variance = False
+        cfg.loss.num_train_timesteps_per_block = 2
+        cfg.train.total_steps = 1
+        cfg.train.prompts_per_step = 1
+        cfg.eval.run_initial_eval = False
+        return cfg
+
+    items = [PromptItem(prompt_id="p1", question="What is 2+2?", ground_truth="4")]
+    orig_mk = trainer_mod.make_verifier_fn
+    calls = {"n": 0}
+
+    def _mixed_verifier(item, format_reward=0.0):
+        def _fn(text, gt):
+            calls["n"] += 1
+            ok = (calls["n"] % 2 == 1)
+            return (1.0 if ok else 0.0), "4", ok, True
+        return _fn
+
+    try:
+        trainer_mod.make_verifier_fn = _mixed_verifier
+
+        # 1) v6_exp0 (seq dual_dpo_rft) -> active update, EMA & AdaKL updated
+        cfg0 = _shrink(load_config(ROOT / "configs" / "v6_exp0_seq_dual_dpo_adakl_ema.yaml"))
+        cfg0.loss.cat_kl_coef = 0.1
+        cfg0.loss.kl_coef_min = 0.01
+        cfg0.storage.output_dir = str(tmp_path / "runs" / "v6_exp0")
+        cfg0.storage.runs_root_dir = str(tmp_path / "runs")
+        t0 = CDLMTrainer(cfg=cfg0, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+        t0.train()
+        r0 = json.loads((Path(cfg0.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+        assert r0["active_steps"] == 1
+        assert math.isfinite(r0["loss_rl"]) and math.isfinite(r0["loss_cat_kl"])
+        assert t0.current_cat_kl_coef != pytest.approx(0.1)
+        assert any(float(m.ema_lora_B.abs().sum().item()) > 0.0 for _, m in iter_lora_modules(t0.adapter.model))
+
+        # 2) v6_exp1 (shared-prefix block branching dual_dpo_rft) -> verify split-block identical prefix pairs
+        cfg1 = _shrink(load_config(ROOT / "configs" / "v6_exp1_block_dual_dpo_adakl_ema.yaml"))
+        cfg1.storage.output_dir = str(tmp_path / "runs" / "v6_exp1")
+        cfg1.storage.runs_root_dir = str(tmp_path / "runs")
+        t1 = CDLMTrainer(cfg=cfg1, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+        samples_br, _, _, _ = t1._collect_step_samples(0)
+        br_pairs = _build_contrastive_block_pairs(samples_br, max_pairs_per_group=3, rng=t1.rng)
+        split_pairs = [(sp, sn) for sp, sn, _ in br_pairs if sp.is_branch and sp.block_idx == samples_br[-1].block_idx or (sp.is_branch and torch.equal(sp.prefix_gen_ids, sn.prefix_gen_ids))]
+        assert len(br_pairs) > 0 and len(split_pairs) > 0
+        t1.train()
+        r1 = json.loads((Path(cfg1.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+        assert r1["active_steps"] == 1 and math.isfinite(r1["loss_rl"])
+
+        # 3) v6_exp2 (seq dpo_rft pure token CE) -> runs cleanly
+        cfg2 = _shrink(load_config(ROOT / "configs" / "v6_exp2_seq_ce_dpo_adakl_ema.yaml"))
+        cfg2.storage.output_dir = str(tmp_path / "runs" / "v6_exp2")
+        cfg2.storage.runs_root_dir = str(tmp_path / "runs")
+        t2 = CDLMTrainer(cfg=cfg2, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+        t2.train()
+        r2 = json.loads((Path(cfg2.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+        assert r2["active_steps"] == 1 and math.isfinite(r2["loss_rl"])
+    finally:
+        trainer_mod.make_verifier_fn = orig_mk

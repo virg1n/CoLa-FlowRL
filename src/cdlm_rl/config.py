@@ -82,8 +82,12 @@ class BranchingConfig:
 
 @dataclass
 class LossConfig:
-    objective: str = "diffusion_nft"  # "diffusion_nft", "awr", or "rft"
-    beta: float = 1.0  # DiffusionNFT beta
+    objective: str = "diffusion_nft"  # "diffusion_nft", "awr", "rft", "dpo_rft", or "dual_dpo_rft"
+    beta: float = 1.0  # DiffusionNFT / DPO beta
+    rft_weight: float = 0.25
+    dual_l2_weight: float = 2.0
+    dual_ce_weight: float = 0.5
+    max_pairs_per_group: int = 3
     awr_tau: float = 0.5
     awr_clip_min: float = 0.05
     awr_clip_max: float = 5.0

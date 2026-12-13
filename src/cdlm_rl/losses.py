@@ -169,3 +169,72 @@ def compute_l2_anchor(
     diff = x_theta.float() - x_ref.detach().float()
     l2_tok = diff.pow(2).sum(dim=-1)
     return _masked_mean(l2_tok, token_mask)
+
+
+def compute_masked_ce_per_row(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    token_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Per-row [B] masked token cross-entropy over denoiser logits."""
+    b, length, vocab = logits.shape
+    ce = F.cross_entropy(
+        logits.float().reshape(b * length, vocab),
+        target_ids.reshape(b * length),
+        reduction="none",
+    ).reshape(b, length)
+    if token_mask is None:
+        return ce.mean(dim=-1)
+    m = token_mask.to(dtype=torch.float32, device=ce.device)
+    return (ce * m).sum(dim=-1) / m.sum(dim=-1).clamp_min(1.0)
+
+
+def compute_masked_l2_per_row(
+    x_theta: torch.Tensor,
+    x_0: torch.Tensor,
+    token_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Per-row [B] masked 16D clean-embedding squared L2 error."""
+    l2 = (x_theta.float() - x_0.detach().float()).pow(2).sum(dim=-1)
+    if token_mask is None:
+        return l2.mean(dim=-1)
+    m = token_mask.to(dtype=torch.float32, device=l2.device)
+    return (l2 * m).sum(dim=-1) / m.sum(dim=-1).clamp_min(1.0)
+
+
+def compute_dual_space_per_row(
+    logits: torch.Tensor,
+    x_theta: torch.Tensor,
+    target_ids: torch.Tensor,
+    x_0: torch.Tensor,
+    gamma_t: torch.Tensor,
+    token_mask: Optional[torch.Tensor] = None,
+    dual_l2_weight: float = 2.0,
+    dual_ce_weight: float = 0.5,
+) -> torch.Tensor:
+    """SNR-blended per-row loss: 16D L2 on noisy steps + token readout CE on clean steps."""
+    e_l2 = compute_masked_l2_per_row(x_theta, x_0, token_mask=token_mask)
+    e_ce = compute_masked_ce_per_row(logits, target_ids, token_mask=token_mask)
+    alpha_sq = torch.sigmoid(-gamma_t.detach().float()).reshape(-1)
+    return float(dual_l2_weight) * (1.0 - alpha_sq) * e_l2 + float(dual_ce_weight) * alpha_sq * e_ce
+
+
+def compute_diffusion_dpo_rft_loss(
+    l_pos_theta: torch.Tensor,
+    l_pos_ref: torch.Tensor,
+    l_neg_theta: torch.Tensor,
+    l_neg_ref: torch.Tensor,
+    beta: float = 1.0,
+    rft_weight: float = 0.25,
+) -> Tuple[torch.Tensor, float, float]:
+    """Rao-Blackwellized Diffusion-DPO contrastive loss + positive RFT anchor."""
+    delta_pos = l_pos_theta.float() - l_pos_ref.detach().float()
+    delta_neg = l_neg_theta.float() - l_neg_ref.detach().float()
+    margin = -float(beta) * (delta_pos - delta_neg)
+    dpo_per = -F.logsigmoid(margin)
+    rft_per = l_pos_theta.float()
+    loss = (dpo_per + float(rft_weight) * rft_per).mean()
+    with torch.no_grad():
+        mean_margin = float(margin.mean().item())
+        mean_acc = float((margin > 0).float().mean().item())
+    return loss, mean_margin, mean_acc

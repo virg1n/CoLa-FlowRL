@@ -70,6 +70,9 @@ class TrainingBlockSample:
     reward: float  # binary/scalar trajectory outcome for optional critic training
     step_records: List[DenoiseStepRecord]
     is_branch: bool = False
+    group_id: int = 0
+    is_finished_eos: bool = False
+    traj_len: int = 0
 
 
 @dataclass
@@ -582,6 +585,7 @@ def _emit_trajectory_samples(
     is_branch: bool = False,
     only_first_block: bool = False,
     max_blocks: int = 0,
+    group_id: int = 0,
 ) -> List[TrainingBlockSample]:
     """Emit trajectory-normalized block samples so total weight per trajectory == base_weight.
 
@@ -621,6 +625,9 @@ def _emit_trajectory_samples(
                     reward=traj.reward,
                     step_records=blk.step_records,
                     is_branch=is_branch,
+                    group_id=group_id,
+                    is_finished_eos=bool(traj.stopped_by_eos),
+                    traj_len=int(traj.num_gen_tokens),
                 ),
                 rel_w,
             )
@@ -712,6 +719,7 @@ def generate_sequence_group(
                     discount=1.0,
                     is_branch=False,
                     max_blocks=int(branch_cfg.max_train_blocks_per_traj),
+                    group_id=traj_id_start,
                 )
             )
     return samples, trajs, stats
@@ -782,6 +790,7 @@ def generate_branched_group(
                     discount=1.0,
                     is_branch=False,
                     max_blocks=int(branch_cfg.max_train_blocks_per_traj),
+                    group_id=traj_id_start,
                 )
             )
             next_traj_id += 1
@@ -863,6 +872,7 @@ def generate_branched_group(
 
         all_trajs.extend(merged_branches)
         if br_has_var or not branch_cfg.skip_zero_variance:
+            branch_group_id = next_traj_id
             for k_idx, merged in enumerate(merged_branches):
                 samples.extend(
                     _emit_trajectory_samples(
@@ -875,6 +885,7 @@ def generate_branched_group(
                         is_branch=True,
                         only_first_block=branch_cfg.branch_only_split_block,
                         max_blocks=int(branch_cfg.max_train_blocks_per_traj),
+                        group_id=branch_group_id,
                     )
                 )
                 next_traj_id += 1

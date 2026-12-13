@@ -17,7 +17,11 @@ from cdlm_rl.losses import (
     build_post_eos_mask,
     compute_awr_loss,
     compute_categorical_kl,
+    compute_diffusion_dpo_rft_loss,
     compute_diffusion_nft_loss,
+    compute_dual_space_per_row,
+    compute_masked_ce_per_row,
+    compute_masked_l2_per_row,
     compute_rft_loss,
 )
 
@@ -240,3 +244,50 @@ def test_eval_ema_sync_and_checkpoint_roundtrip(tmp_path):
         q.ema_lora_B.to(torch.bfloat16).float(),
         atol=1e-2,
     )
+
+
+def test_dual_space_and_diffusion_dpo_rft_losses():
+    torch.manual_seed(11)
+    b, length, vocab, dim = 2, 6, 32, 16
+    logits = torch.randn(b, length, vocab, requires_grad=True)
+    x_theta = torch.randn(b, length, dim, requires_grad=True)
+    target_ids = torch.randint(0, vocab, (b, length))
+    x_0 = torch.randn(b, length, dim)
+    mask = torch.ones(b, length)
+    mask[:, 4:] = 0.0
+
+    # Pure noisy gamma=+10 -> sigmoid(-10) ~ 4.5e-5 -> ~100% 16D L2 weight
+    e_l2 = compute_masked_l2_per_row(x_theta, x_0, token_mask=mask)
+    e_ce = compute_masked_ce_per_row(logits, target_ids, token_mask=mask)
+    dual_noisy = compute_dual_space_per_row(
+        logits, x_theta, target_ids, x_0, torch.full((b,), 10.0),
+        token_mask=mask, dual_l2_weight=2.0, dual_ce_weight=0.5,
+    )
+    assert torch.allclose(dual_noisy, 2.0 * e_l2, atol=1e-3, rtol=1e-3)
+
+    # Pure clean gamma=-10 -> sigmoid(+10) ~ 0.99995 -> ~100% Token CE weight
+    dual_clean = compute_dual_space_per_row(
+        logits, x_theta, target_ids, x_0, torch.full((b,), -10.0),
+        token_mask=mask, dual_l2_weight=2.0, dual_ce_weight=0.5,
+    )
+    assert torch.allclose(dual_clean, 0.5 * e_ce, atol=1e-3, rtol=1e-3)
+
+    # Diffusion-DPO+RFT loss decreases when positive improves and negative worsens relative to ref
+    l_pos_ref = torch.tensor([2.0, 2.0])
+    l_neg_ref = torch.tensor([2.0, 2.0])
+    l_pos_bad = torch.tensor([2.2, 2.2], requires_grad=True)
+    l_neg_bad = torch.tensor([1.8, 1.8], requires_grad=True)
+    loss_high, mar_low, acc_low = compute_diffusion_dpo_rft_loss(
+        l_pos_bad, l_pos_ref, l_neg_bad, l_neg_ref, beta=1.0, rft_weight=0.25
+    )
+    loss_high.backward()
+    assert float(l_pos_bad.grad.mean().item()) > 0.0  # wants l_pos_theta lower
+    assert float(l_neg_bad.grad.mean().item()) < 0.0  # wants l_neg_theta higher
+
+    l_pos_good = torch.tensor([1.5, 1.5])
+    l_neg_good = torch.tensor([2.5, 2.5])
+    loss_low, mar_high, acc_high = compute_diffusion_dpo_rft_loss(
+        l_pos_good, l_pos_ref, l_neg_good, l_neg_ref, beta=1.0, rft_weight=0.25
+    )
+    assert float(loss_low.item()) < float(loss_high.item())
+    assert mar_high > mar_low and acc_high == 1.0 and acc_low == 0.0
