@@ -13,6 +13,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from .adaptive_compute import (
+    AdaptiveBlockComputePolicy,
+    build_adaptive_router,
+    compute_router_grpo_loss,
+)
 from .config import ExperimentConfig
 from .critic import ContextualBlockCritic
 from .data import PromptItem, encode_prompt_ids, load_datasets, make_verifier_fn
@@ -618,6 +623,7 @@ class CDLMTrainer:
         train_items: Optional[List[PromptItem]] = None,
         eval_items: Optional[List[PromptItem]] = None,
         critic: Optional[ContextualBlockCritic] = None,
+        router: Optional[AdaptiveBlockComputePolicy] = None,
     ) -> None:
         self.cfg = cfg
         self.adapter = adapter
@@ -642,6 +648,25 @@ class CDLMTrainer:
             ).to(device=adapter.device, dtype=torch.float32)
         else:
             self.critic = None
+
+        if router is not None:
+            self.router: Optional[AdaptiveBlockComputePolicy] = router
+        elif cfg.adaptive_compute.enabled:
+            self.router = build_adaptive_router(
+                adapter.config, cfg.adaptive_compute, adapter.device
+            )
+        else:
+            self.router = None
+
+        self.router_optimizer: Optional[torch.optim.Optimizer] = (
+            torch.optim.AdamW(
+                self.router.parameters(),
+                lr=cfg.adaptive_compute.router_lr,
+                weight_decay=0.01,
+            )
+            if self.router is not None
+            else None
+        )
 
         param_groups: List[Dict[str, Any]] = [
             {"params": list(lora_parameters(adapter.model)), "lr": cfg.train.lr}
@@ -674,9 +699,12 @@ class CDLMTrainer:
         self.cum_rollout_nfe = 0
         self.current_cat_kl_coef = float(cfg.loss.cat_kl_coef)
         self.step0_per_id: Optional[Dict[str, bool]] = None
+        self._last_router_groups: List[List[Any]] = []
 
     def resume(self, ckpt_path: Path) -> None:
-        meta = load_lora_checkpoint(ckpt_path, self.adapter.model, critic=self.critic)
+        meta = load_lora_checkpoint(
+            ckpt_path, self.adapter.model, critic=self.critic, router=self.router
+        )
         self.start_step = int(meta.get("step", 0))
         self.active_steps = int(meta.get("active_steps", 0))
         self.best_pass_at_1 = float(meta.get("best_pass_at_1", -1.0))
@@ -713,6 +741,7 @@ class CDLMTrainer:
             active_adapter=eval_adapter,
             baseline_per_id=self.step0_per_id,
             out_per_id=per_id_capture,
+            adaptive_router=self.router,
         )
         if step == 0 and per_id_capture:
             self.step0_per_id = per_id_capture
@@ -735,6 +764,7 @@ class CDLMTrainer:
                 self.adapter.model,
                 critic=self.critic,
                 source=eval_adapter,
+                router=self.router,
                 metadata={
                     "step": step,
                     "active_steps": self.active_steps,
@@ -767,6 +797,7 @@ class CDLMTrainer:
         next_traj_id = 0
 
         rollout_critic = self.critic if (self.critic is not None and self.cfg.critic.use_for_branching) else None
+        router_groups: List[List[Any]] = []
 
         for item_idx, item in enumerate(items):
             prompt_ids = encode_prompt_ids(
@@ -790,6 +821,7 @@ class CDLMTrainer:
                     generator=self.torch_gen,
                     base_seed=base_seed,
                     critic=rollout_critic,
+                    adaptive_router=self.router,
                 )
             else:
                 samples, trajs, st = generate_sequence_group(
@@ -803,8 +835,10 @@ class CDLMTrainer:
                     generator=self.torch_gen,
                     base_seed=base_seed,
                     critic=rollout_critic,
+                    adaptive_router=self.router,
                 )
 
+            router_groups.append(trajs)
             next_traj_id += len(trajs) + 1
             all_samples.extend(samples)
             agg_stats.rollout_tokens += st.rollout_tokens
@@ -820,6 +854,7 @@ class CDLMTrainer:
         if self.cfg.loss.objective == "rft":
             all_samples = [s for s in all_samples if s.reward >= 0.5]
 
+        self._last_router_groups = router_groups
         mean_reward = sum(rewards) / max(len(rewards), 1)
         pass_rate = sum(int(c) for c in correct_flags) / max(len(correct_flags), 1)
         return all_samples, agg_stats, mean_reward, pass_rate
@@ -1130,6 +1165,34 @@ class CDLMTrainer:
         out["grad_norm"] = grad_norm_val
         return out
 
+    def _optimize_router_step(self, traj_groups: List[List[Any]]) -> Dict[str, float]:
+        if self.router is None or self.router_optimizer is None or not traj_groups:
+            return {
+                "router_loss": 0.0,
+                "router_entropy": 0.0,
+                "avg_block_steps": 0.0,
+                "escalate_rate": 0.0,
+            }
+        self.router.train()
+        epochs = max(1, int(self.cfg.adaptive_compute.router_epochs))
+        last_stats: Dict[str, float] = {}
+        for _ in range(epochs):
+            self.router_optimizer.zero_grad(set_to_none=True)
+            loss_r, stats_r = compute_router_grpo_loss(
+                router=self.router,
+                traj_groups=traj_groups,
+                cfg=self.cfg.adaptive_compute,
+                device=self.adapter.device,
+            )
+            last_stats = stats_r
+            if loss_r is None:
+                break
+            loss_r.backward()
+            torch.nn.utils.clip_grad_norm_(self.router.parameters(), max_norm=1.0)
+            self.router_optimizer.step()
+        self.router.eval()
+        return last_stats
+
     def train(self) -> Dict[str, Any]:
         trainable_params, total_params = count_parameters(self.adapter.model)
         print(
@@ -1184,6 +1247,7 @@ class CDLMTrainer:
             self.cum_rollout_nfe += stats.rollout_nfe
 
             opt_metrics = self._optimize_step(samples)
+            router_metrics = self._optimize_router_step(self._last_router_groups)
             did_update = opt_metrics.get("did_update", 1.0 if samples else 0.0) > 0.0
             if did_update:
                 self.active_steps += 1
@@ -1240,15 +1304,25 @@ class CDLMTrainer:
                 "step_time_sec": round(step_time, 2),
                 "vram_peak_gb": round(vram_gb, 2),
             }
+            if self.router is not None:
+                row["avg_block_steps"] = round(router_metrics.get("avg_block_steps", 0.0), 3)
+                row["escalate_rate"] = round(router_metrics.get("escalate_rate", 0.0), 4)
+                row["router_entropy"] = round(router_metrics.get("router_entropy", 0.0), 4)
+                row["router_loss"] = round(router_metrics.get("router_loss", 0.0), 5)
             with (self.output_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
 
             if step % max(1, int(self.cfg.train.log_every_steps)) == 0:
                 kl_c_str = f" kl_c={self.current_cat_kl_coef:.3f}" if self.cfg.loss.adaptive_kl else ""
+                r_str = (
+                    f" r_steps={router_metrics.get('avg_block_steps', 0.0):.1f}"
+                    if self.router is not None
+                    else ""
+                )
                 print(
                     f"[{self.cfg.name}] step={step}/{self.cfg.train.total_steps} "
                     f"r={mean_reward:.3f} pass={pass_rate:.3f} "
-                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f}{kl_c_str} "
+                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f}{kl_c_str}{r_str} "
                     f"toks={self.cum_rollout_tokens} dt={step_time:.1f}s"
                 )
 
@@ -1294,6 +1368,7 @@ class CDLMTrainer:
                     self.adapter.model,
                     critic=self.critic,
                     include_ema=(self.cfg.lora.eval_ema_decay > 0.0),
+                    router=self.router,
                     metadata={
                         "step": step,
                         "active_steps": self.active_steps,
@@ -1336,6 +1411,7 @@ class CDLMTrainer:
             self.adapter.model,
             critic=self.critic,
             source=final_source,
+            router=self.router,
             metadata={
                 "step": last_completed_step,
                 "active_steps": self.active_steps,

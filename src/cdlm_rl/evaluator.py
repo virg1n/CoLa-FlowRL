@@ -10,6 +10,7 @@ import zlib
 
 import torch
 
+from .adaptive_compute import AdaptiveBlockComputePolicy
 from .config import EvalConfig, RolloutConfig
 from .data import PromptItem, encode_prompt_ids, make_verifier_fn
 from .lora import AdapterName
@@ -67,6 +68,7 @@ def evaluate_model(
     active_adapter: AdapterName = "policy",
     baseline_per_id: Optional[Dict[str, bool]] = None,
     out_per_id: Optional[Dict[str, bool]] = None,
+    adaptive_router: Optional[AdaptiveBlockComputePolicy] = None,
 ) -> Dict[str, Any]:
     """Run deterministic batched evaluation and optionally append metrics/samples to disk."""
     t_start = time.time()
@@ -97,6 +99,8 @@ def evaluate_model(
     reward_sum = 0.0
     gen_tokens_sum = 0
     nfe_sum = 0
+    router_steps: List[int] = []
+    router_esc: List[bool] = []
     logged_samples: List[Dict[str, Any]] = []
     cur_per_id: Dict[str, bool] = {}
 
@@ -137,9 +141,14 @@ def evaluate_model(
             critic=None,
             for_eval=True,
             cache_step_records=False,
+            adaptive_router=adaptive_router,
         )
 
         for item, traj in zip(batch_items, trajs):
+            for blk in traj.blocks:
+                if blk.router_decision is not None:
+                    router_steps.append(int(blk.router_decision.steps_used))
+                    router_esc.append(bool(blk.router_decision.escalated))
             text = adapter.tokenizer.decode(traj.gen_ids.tolist(), skip_special_tokens=True)
             verifier = make_verifier_fn(item, format_reward=format_reward)
             reward, parsed, is_correct, has_format = verifier(text, item.ground_truth)
@@ -183,6 +192,13 @@ def evaluate_model(
         "avg_nfe": round(nfe_sum / n, 2),
         "eval_duration_sec": round(eval_duration, 2),
     }
+    if router_steps:
+        metrics["avg_block_steps"] = round(sum(router_steps) / len(router_steps), 3)
+        metrics["escalate_rate"] = round(sum(int(e) for e in router_esc) / len(router_esc), 4)
+        if adaptive_router is not None and adaptive_router.mode == "adastep":
+            for s_choice in adaptive_router.step_choices:
+                frac = sum(1 for s in router_steps if s == s_choice) / len(router_steps)
+                metrics[f"frac_s{s_choice}"] = round(frac, 4)
     if baseline_per_id:
         shared = [pid for pid in cur_per_id if pid in baseline_per_id]
         if shared:

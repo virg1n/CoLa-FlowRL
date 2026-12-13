@@ -8,7 +8,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
+from torch.distributions import Categorical
 
+from .adaptive_compute import (
+    AdaptiveBlockComputePolicy,
+    RouterDecision,
+    extract_draft_block_features,
+    extract_prefix_kv_features,
+)
 from .config import BranchingConfig, RolloutConfig
 from .critic import ContextualBlockCritic, compute_critic_branch_scores
 from .losses import build_post_eos_mask
@@ -31,6 +38,7 @@ class BlockRecord:
     mid_entropy: float
     critic_q: Optional[float] = None
     step_records: List[DenoiseStepRecord] = field(default_factory=list)
+    router_decision: Optional[RouterDecision] = None
 
 
 @dataclass
@@ -185,6 +193,172 @@ def _row_noise(
     return torch.stack(zs, dim=0)
 
 
+def _denoise_subbatch(
+    adapter: SigmaAdapter,
+    z: torch.Tensor,
+    cache: SigmaKVCache,
+    key_valid: torch.Tensor,
+    block_position_ids: torch.Tensor,
+    embedding_matrix: torch.Tensor,
+    gamma_grid: torch.Tensor,
+    steps: int,
+    sampler: str,
+    guidance_scale: float,
+    score_temp: float,
+    active_adapter: str,
+    row_seeds: Optional[Sequence[int]],
+    block_idx: int,
+    block_len: int,
+    record_steps: bool,
+    critic: Optional[ContextualBlockCritic],
+    generator: Optional[torch.Generator],
+    return_last_hidden: bool = False,
+    seed_salt: int = 0,
+) -> Tuple[
+    torch.Tensor,
+    List[float],
+    List[float],
+    List[Optional[float]],
+    List[List[DenoiseStepRecord]],
+    List[int],
+    Optional[torch.Tensor],
+]:
+    """Run the denoising loop for a sub-batch sharing a step budget `steps`."""
+    device = adapter.device
+    cur = int(z.shape[0])
+    mid_step_idx = steps // 2
+    x_selfcond: Optional[torch.Tensor] = None
+    step_records_per_row: List[List[DenoiseStepRecord]] = [[] for _ in range(cur)]
+    mid_entropies = [0.0] * cur
+    final_entropies = [0.0] * cur
+    critic_qs: List[Optional[float]] = [None] * cur
+    nfe_per_row = [0] * cur
+    final_logits: Optional[torch.Tensor] = None
+    last_hidden: Optional[torch.Tensor] = None
+
+    for i in range(steps + 1):
+        gamma_t = gamma_grid[i : i + 1]
+        want_hidden = (critic is not None and i == mid_step_idx) or (
+            return_last_hidden and i == steps
+        )
+        out = adapter.denoise_block(
+            z=z,
+            gamma_t=gamma_t,
+            cache=cache,
+            key_valid=key_valid,
+            block_position_ids=block_position_ids,
+            embedding_matrix=embedding_matrix,
+            x_selfcond=x_selfcond,
+            guidance_scale=guidance_scale,
+            active_adapter=active_adapter,  # type: ignore[arg-type]
+            compute_mean=(i < steps),
+            return_hidden=want_hidden,
+            check_finite=True,
+        )
+        for r_idx in range(cur):
+            nfe_per_row[r_idx] += out.nfe
+
+        if record_steps:
+            # Store cached z and self-cond in float32 (not bf16) so the Bayes output prior
+            # `(alpha / sigma_sq) * z @ E^T` does not suffer quantization error at low noise.
+            z_cpu = z.detach().to(dtype=torch.float32, device="cpu")
+            sc_cpu = (
+                x_selfcond.detach().to(dtype=torch.float32, device="cpu")
+                if x_selfcond is not None
+                else None
+            )
+            g_val = float(gamma_t.item())
+            for r_idx in range(cur):
+                step_records_per_row[r_idx].append(
+                    DenoiseStepRecord(
+                        step_idx=i,
+                        gamma=g_val,
+                        z=z_cpu[r_idx],
+                        x_selfcond=sc_cpu[r_idx] if sc_cpu is not None else None,
+                    )
+                )
+
+        if i == mid_step_idx:
+            log_p = F.log_softmax(out.logits.float(), dim=-1)
+            ent = -(log_p.exp() * log_p).sum(dim=-1).mean(dim=-1)
+            for r_idx in range(cur):
+                mid_entropies[r_idx] = float(ent[r_idx].item())
+            if critic is not None and out.hidden is not None:
+                q_pred = critic(out.hidden, gamma_t)
+                for r_idx in range(cur):
+                    critic_qs[r_idx] = float(q_pred[r_idx].item())
+
+        if i == steps:
+            log_pf = F.log_softmax(out.logits.float(), dim=-1)
+            ent_f = -(log_pf.exp() * log_pf).sum(dim=-1).mean(dim=-1)
+            for r_idx in range(cur):
+                final_entropies[r_idx] = float(ent_f[r_idx].item())
+            final_logits = out.logits
+            if return_last_hidden and out.hidden is not None:
+                last_hidden = out.hidden.detach()
+            break
+
+        x_selfcond = out.cond_mean.detach().float()
+        alpha_sq_t = torch.sigmoid(-gamma_t)
+        sigma_t = torch.sigmoid(gamma_t).sqrt()
+        alpha_t = alpha_sq_t.sqrt()
+        x64 = out.x_guided.double()
+        epsilon = (z - alpha_t * x64) / sigma_t.clamp(min=1e-8)
+        if score_temp != 1.0:
+            epsilon = epsilon / float(score_temp)
+            x64 = (z - sigma_t * epsilon) / alpha_t.clamp(min=1e-8)
+
+        gamma_s = gamma_grid[i + 1 : i + 2]
+        alpha_sq_s = torch.sigmoid(-gamma_s)
+        alpha_s = alpha_sq_s.sqrt()
+        sigma_s = torch.sigmoid(gamma_s).sqrt()
+
+        if sampler == "ddpm":
+            c = -torch.expm1(gamma_s - gamma_t)
+            if row_seeds is not None:
+                noise = _row_noise(
+                    [int(s) + seed_salt for s in row_seeds],
+                    block_idx,
+                    i,
+                    block_len,
+                    adapter.config.embed_dim,
+                    device,
+                )
+            else:
+                noise = torch.randn(z.shape, device=device, dtype=z.dtype, generator=generator)
+            z = (
+                (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z
+                + c * alpha_s * x64
+                + (c * (1.0 - alpha_sq_s)).clamp(min=0.0).sqrt() * noise
+            )
+        elif sampler == "fresh_x0":
+            if row_seeds is not None:
+                noise = _row_noise(
+                    [int(s) + seed_salt for s in row_seeds],
+                    block_idx,
+                    i,
+                    block_len,
+                    adapter.config.embed_dim,
+                    device,
+                )
+            else:
+                noise = torch.randn(z.shape, device=device, dtype=z.dtype, generator=generator)
+            z = alpha_s * x64 + sigma_s * noise
+        else:  # ddim
+            z = alpha_s * x64 + sigma_s * epsilon
+
+    assert final_logits is not None
+    return (
+        final_logits,
+        mid_entropies,
+        final_entropies,
+        critic_qs,
+        step_records_per_row,
+        nfe_per_row,
+        last_hidden,
+    )
+
+
 @torch.no_grad()
 def rollout_from_cache(
     adapter: SigmaAdapter,
@@ -201,6 +375,7 @@ def rollout_from_cache(
     critic: Optional[ContextualBlockCritic] = None,
     for_eval: bool = False,
     cache_step_records: Optional[bool] = None,
+    adaptive_router: Optional[AdaptiveBlockComputePolicy] = None,
 ) -> Tuple[List[Trajectory], int, int]:
     """Run batched block-diffusion sampling with per-row seeding and dynamic EOS compaction."""
     device = adapter.device
@@ -225,15 +400,21 @@ def rollout_from_cache(
 
     num_blocks = math.ceil(remaining_tokens / block)
     record_steps = rollout_cfg.cache_step_records if cache_step_records is None else cache_step_records
-    mid_step_idx = steps // 2
 
-    gamma_grid = adapter.get_gamma_grid(
-        steps=steps,
-        time_schedule=rollout_cfg.time_schedule,
-        sampling_gamma_bounds=rollout_cfg.sampling_gamma_bounds,
-        time_rho=rollout_cfg.time_rho,
-        device=device,
-    )
+    gamma_grid_by_steps: Dict[int, torch.Tensor] = {}
+
+    def _get_grid(s_val: int) -> torch.Tensor:
+        if s_val not in gamma_grid_by_steps:
+            gamma_grid_by_steps[s_val] = adapter.get_gamma_grid(
+                steps=s_val,
+                time_schedule=rollout_cfg.time_schedule,
+                sampling_gamma_bounds=rollout_cfg.sampling_gamma_bounds,
+                time_rho=rollout_cfg.time_rho,
+                device=device,
+            )
+        return gamma_grid_by_steps[s_val]
+
+    gamma_grid = _get_grid(steps)
     embedding_matrix = adapter.embedding_matrix()
 
     cache = initial_cache.clone()
@@ -244,6 +425,9 @@ def rollout_from_cache(
 
     per_seq_blocks: List[List[BlockRecord]] = [[] for _ in range(b)]
     per_seq_nfe = [0] * b
+    prev_mid_ent = [0.0] * b
+    prev_final_ent = [0.0] * b
+    prev_step_norm = [0.5] * b
     total_nfe = 0
     total_tokens = 0
     cur_generated = 0
@@ -279,115 +463,246 @@ def rollout_from_cache(
                 dtype=torch.float64,
                 generator=generator,
             )
-        x_selfcond: Optional[torch.Tensor] = None
-        step_records_per_row: List[List[DenoiseStepRecord]] = [[] for _ in range(cur)]
-        mid_entropies = [0.0] * cur
-        critic_qs: List[Optional[float]] = [None] * cur
-        final_logits: Optional[torch.Tensor] = None
 
-        for i in range(steps + 1):
-            gamma_t = gamma_grid[i : i + 1]
-            want_hidden = critic is not None and i == mid_step_idx
-            out = adapter.denoise_block(
+        decisions_for_cur: List[Optional[RouterDecision]] = [None] * cur
+        alive_seeds = [row_seeds[orig] for orig in alive] if row_seeds is not None else None
+
+        if adaptive_router is None:
+            (
+                final_logits,
+                mid_entropies,
+                final_entropies,
+                critic_qs,
+                step_records_per_row,
+                nfe_per_row,
+                _,
+            ) = _denoise_subbatch(
+                adapter=adapter,
                 z=z,
-                gamma_t=gamma_t,
                 cache=cache,
                 key_valid=key_valid,
                 block_position_ids=block_position_ids,
                 embedding_matrix=embedding_matrix,
-                x_selfcond=x_selfcond,
+                gamma_grid=gamma_grid,
+                steps=steps,
+                sampler=sampler,
                 guidance_scale=guidance_scale,
-                active_adapter=active_adapter,  # type: ignore[arg-type]
-                compute_mean=(i < steps),
-                return_hidden=want_hidden,
-                check_finite=True,
+                score_temp=score_temp,
+                active_adapter=active_adapter,
+                row_seeds=alive_seeds,
+                block_idx=block_idx,
+                block_len=block,
+                record_steps=record_steps,
+                critic=critic,
+                generator=generator,
             )
-            total_nfe += cur * out.nfe
-            for orig in alive:
-                per_seq_nfe[orig] += out.nfe
+        elif adaptive_router.mode == "adastep":
+            feats = extract_prefix_kv_features(
+                cache=cache,
+                key_valid=key_valid,
+                block_idx=block_idx,
+                prev_mid_ent=[prev_mid_ent[o] for o in alive],
+                prev_final_ent=[prev_final_ent[o] for o in alive],
+                prev_step_norm=[prev_step_norm[o] for o in alive],
+            )
+            r_logits = adaptive_router(feats)
+            r_dist = Categorical(logits=r_logits)
+            if for_eval:
+                actions_t = r_logits.argmax(dim=-1)
+            elif generator is not None:
+                actions_t = torch.multinomial(r_dist.probs, 1, generator=generator).squeeze(-1)
+            else:
+                actions_t = r_dist.sample()
+            log_probs_t = r_dist.log_prob(actions_t)
+            chosen_actions = [int(actions_t[r].item()) for r in range(cur)]
+            chosen_steps = [adaptive_router.step_choices[a] for a in chosen_actions]
 
-            if record_steps:
-                # Store cached z and self-cond in float32 (not bf16) so the Bayes output prior
-                # `(alpha / sigma_sq) * z @ E^T` does not suffer quantization error at low noise.
-                z_cpu = z.detach().to(dtype=torch.float32, device="cpu")
-                sc_cpu = (
-                    x_selfcond.detach().to(dtype=torch.float32, device="cpu")
-                    if x_selfcond is not None
-                    else None
+            final_logits_slots: List[Optional[torch.Tensor]] = [None] * cur
+            mid_entropies = [0.0] * cur
+            final_entropies = [0.0] * cur
+            critic_qs = [None] * cur
+            step_records_per_row = [[] for _ in range(cur)]
+            nfe_per_row = [0] * cur
+
+            for s_val in sorted(set(chosen_steps)):
+                sub_idx = [r for r, cs in enumerate(chosen_steps) if cs == s_val]
+                idx_t = torch.tensor(sub_idx, device=device, dtype=torch.long)
+                sub_seeds = [alive_seeds[r] for r in sub_idx] if alive_seeds is not None else None
+                (
+                    sub_logits,
+                    sub_mid,
+                    sub_fin,
+                    sub_q,
+                    sub_recs,
+                    sub_nfe,
+                    _,
+                ) = _denoise_subbatch(
+                    adapter=adapter,
+                    z=z.index_select(0, idx_t),
+                    cache=cache.select_batch(idx_t),
+                    key_valid=key_valid.index_select(0, idx_t),
+                    block_position_ids=block_position_ids.index_select(0, idx_t),
+                    embedding_matrix=embedding_matrix,
+                    gamma_grid=_get_grid(s_val),
+                    steps=s_val,
+                    sampler=sampler,
+                    guidance_scale=guidance_scale,
+                    score_temp=score_temp,
+                    active_adapter=active_adapter,
+                    row_seeds=sub_seeds,
+                    block_idx=block_idx,
+                    block_len=block,
+                    record_steps=record_steps,
+                    critic=critic,
+                    generator=generator,
                 )
-                g_val = float(gamma_t.item())
-                for r_idx in range(cur):
-                    step_records_per_row[r_idx].append(
-                        DenoiseStepRecord(
-                            step_idx=i,
-                            gamma=g_val,
-                            z=z_cpu[r_idx],
-                            x_selfcond=sc_cpu[r_idx] if sc_cpu is not None else None,
-                        )
-                    )
+                for k_i, r in enumerate(sub_idx):
+                    final_logits_slots[r] = sub_logits[k_i]
+                    mid_entropies[r] = sub_mid[k_i]
+                    final_entropies[r] = sub_fin[k_i]
+                    critic_qs[r] = sub_q[k_i]
+                    step_records_per_row[r] = sub_recs[k_i]
+                    nfe_per_row[r] = sub_nfe[k_i]
 
-            if i == mid_step_idx:
-                log_p = F.log_softmax(out.logits.float(), dim=-1)
-                ent = -(log_p.exp() * log_p).sum(dim=-1).mean(dim=-1)
-                for r_idx in range(cur):
-                    mid_entropies[r_idx] = float(ent[r_idx].item())
-                if critic is not None and out.hidden is not None:
-                    q_pred = critic(out.hidden, gamma_t)
-                    for r_idx in range(cur):
-                        critic_qs[r_idx] = float(q_pred[r_idx].item())
+            final_logits = torch.stack([t for t in final_logits_slots if t is not None], dim=0)
+            for r in range(cur):
+                decisions_for_cur[r] = RouterDecision(
+                    features=feats[r].detach().cpu(),
+                    action=chosen_actions[r],
+                    log_prob=float(log_probs_t[r].item()),
+                    steps_used=chosen_steps[r],
+                    escalated=False,
+                )
+        elif adaptive_router.mode == "draft_escalate":
+            d_steps = adaptive_router.draft_steps
+            e_steps = adaptive_router.escalate_steps
+            (
+                final_logits,
+                mid_entropies,
+                final_entropies,
+                critic_qs,
+                step_records_per_row,
+                nfe_per_row,
+                draft_hidden,
+            ) = _denoise_subbatch(
+                adapter=adapter,
+                z=z,
+                cache=cache,
+                key_valid=key_valid,
+                block_position_ids=block_position_ids,
+                embedding_matrix=embedding_matrix,
+                gamma_grid=_get_grid(d_steps),
+                steps=d_steps,
+                sampler=sampler,
+                guidance_scale=guidance_scale,
+                score_temp=score_temp,
+                active_adapter=active_adapter,
+                row_seeds=alive_seeds,
+                block_idx=block_idx,
+                block_len=block,
+                record_steps=record_steps,
+                critic=critic,
+                generator=generator,
+                return_last_hidden=True,
+            )
+            assert draft_hidden is not None
+            draft_tokens = final_logits.argmax(dim=-1)
+            draft_valid = build_post_eos_mask(draft_tokens, adapter.stop_token_ids)
+            feats = extract_draft_block_features(
+                draft_hidden=draft_hidden,
+                draft_logits=final_logits,
+                valid_mask=draft_valid,
+                block_idx=block_idx,
+                draft_mid_ent=mid_entropies,
+            )
+            r_logits = adaptive_router(feats)
+            r_dist = Categorical(logits=r_logits)
+            if for_eval:
+                actions_t = r_logits.argmax(dim=-1)
+            elif generator is not None:
+                actions_t = torch.multinomial(r_dist.probs, 1, generator=generator).squeeze(-1)
+            else:
+                actions_t = r_dist.sample()
+            log_probs_t = r_dist.log_prob(actions_t)
+            chosen_actions = [int(actions_t[r].item()) for r in range(cur)]
+            esc_rows = [r for r, act in enumerate(chosen_actions) if act == 1]
 
-            if i == steps:
-                final_logits = out.logits
-                break
-
-            x_selfcond = out.cond_mean.detach().float()
-            alpha_sq_t = torch.sigmoid(-gamma_t)
-            sigma_t = torch.sigmoid(gamma_t).sqrt()
-            alpha_t = alpha_sq_t.sqrt()
-            x64 = out.x_guided.double()
-            epsilon = (z - alpha_t * x64) / sigma_t.clamp(min=1e-8)
-            if score_temp != 1.0:
-                epsilon = epsilon / float(score_temp)
-                x64 = (z - sigma_t * epsilon) / alpha_t.clamp(min=1e-8)
-
-            gamma_s = gamma_grid[i + 1 : i + 2]
-            alpha_sq_s = torch.sigmoid(-gamma_s)
-            alpha_s = alpha_sq_s.sqrt()
-            sigma_s = torch.sigmoid(gamma_s).sqrt()
-
-            if sampler == "ddpm":
-                c = -torch.expm1(gamma_s - gamma_t)
-                if row_seeds is not None:
-                    noise = _row_noise(
-                        [row_seeds[orig] for orig in alive],
+            if esc_rows:
+                idx_t = torch.tensor(esc_rows, device=device, dtype=torch.long)
+                if alive_seeds is not None:
+                    esc_seeds = [alive_seeds[r] for r in esc_rows]
+                    z_esc = _row_noise(
+                        [int(s) + 77777 for s in esc_seeds],
                         block_idx,
-                        i,
+                        None,
                         block,
                         adapter.config.embed_dim,
                         device,
                     )
                 else:
-                    noise = torch.randn(z.shape, device=device, dtype=z.dtype, generator=generator)
-                z = (
-                    (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z
-                    + c * alpha_s * x64
-                    + (c * (1.0 - alpha_sq_s)).clamp(min=0.0).sqrt() * noise
-                )
-            elif sampler == "fresh_x0":
-                if row_seeds is not None:
-                    noise = _row_noise(
-                        [row_seeds[orig] for orig in alive],
-                        block_idx,
-                        i,
+                    esc_seeds = None
+                    z_esc = torch.randn(
+                        len(esc_rows),
                         block,
                         adapter.config.embed_dim,
-                        device,
+                        device=device,
+                        dtype=torch.float64,
+                        generator=generator,
                     )
-                else:
-                    noise = torch.randn(z.shape, device=device, dtype=z.dtype, generator=generator)
-                z = alpha_s * x64 + sigma_s * noise
-            else:  # ddim
-                z = alpha_s * x64 + sigma_s * epsilon
+                (
+                    esc_logits,
+                    esc_mid,
+                    esc_fin,
+                    esc_q,
+                    esc_recs,
+                    esc_nfe,
+                    _,
+                ) = _denoise_subbatch(
+                    adapter=adapter,
+                    z=z_esc,
+                    cache=cache.select_batch(idx_t),
+                    key_valid=key_valid.index_select(0, idx_t),
+                    block_position_ids=block_position_ids.index_select(0, idx_t),
+                    embedding_matrix=embedding_matrix,
+                    gamma_grid=_get_grid(e_steps),
+                    steps=e_steps,
+                    sampler=sampler,
+                    guidance_scale=guidance_scale,
+                    score_temp=score_temp,
+                    active_adapter=active_adapter,
+                    row_seeds=esc_seeds,
+                    block_idx=block_idx,
+                    block_len=block,
+                    record_steps=record_steps,
+                    critic=critic,
+                    generator=generator,
+                    seed_salt=77777,
+                )
+                final_logits = final_logits.clone()
+                for k_i, r in enumerate(esc_rows):
+                    final_logits[r] = esc_logits[k_i]
+                    mid_entropies[r] = esc_mid[k_i]
+                    final_entropies[r] = esc_fin[k_i]
+                    if esc_q[k_i] is not None:
+                        critic_qs[r] = esc_q[k_i]
+                    step_records_per_row[r] = esc_recs[k_i]
+                    nfe_per_row[r] += esc_nfe[k_i]
+
+            for r in range(cur):
+                act = chosen_actions[r]
+                decisions_for_cur[r] = RouterDecision(
+                    features=feats[r].detach().cpu(),
+                    action=act,
+                    log_prob=float(log_probs_t[r].item()),
+                    steps_used=(d_steps if act == 0 else d_steps + e_steps),
+                    escalated=(act == 1),
+                )
+        else:
+            raise ValueError(f"Unknown adaptive_router.mode '{adaptive_router.mode}'")
+
+        for r_idx, orig in enumerate(alive):
+            per_seq_nfe[orig] += nfe_per_row[r_idx]
+            total_nfe += nfe_per_row[r_idx]
 
         assert final_logits is not None
         if last_step_sampling == "softmax":
@@ -412,7 +727,12 @@ def rollout_from_cache(
         token_ids_cpu = token_ids.detach().cpu()
         valid_masks_cpu = valid_masks.detach().cpu()
 
+        s_min = min(adaptive_router.step_choices) if (adaptive_router is not None and adaptive_router.step_choices) else 8
+        s_max = max(adaptive_router.step_choices) if (adaptive_router is not None and adaptive_router.step_choices) else 32
+        s_span = max(s_max - s_min, 1)
+
         for r_idx, orig in enumerate(alive):
+            dec = decisions_for_cur[r_idx]
             per_seq_blocks[orig].append(
                 BlockRecord(
                     block_idx=block_idx,
@@ -421,8 +741,14 @@ def rollout_from_cache(
                     mid_entropy=mid_entropies[r_idx],
                     critic_q=critic_qs[r_idx],
                     step_records=step_records_per_row[r_idx],
+                    router_decision=dec,
                 )
             )
+            prev_mid_ent[orig] = mid_entropies[r_idx]
+            prev_final_ent[orig] = final_entropies[r_idx]
+            if dec is not None:
+                prev_step_norm[orig] = (dec.steps_used - s_min) / s_span
+
             valid_count = int(valid_masks_cpu[r_idx].sum().item())
             total_tokens += valid_count
             if valid_count < block or any(
@@ -670,6 +996,7 @@ def generate_sequence_group(
     generator: Optional[torch.Generator] = None,
     base_seed: Optional[int] = None,
     critic: Optional[ContextualBlockCritic] = None,
+    adaptive_router: Optional[AdaptiveBlockComputePolicy] = None,
 ) -> Tuple[List[TrainingBlockSample], List[Trajectory], RolloutBatchStats]:
     """Sequence-level GRPO/DiffusionNFT rollout group (exp0 baseline)."""
     g = int(branch_cfg.group_size)
@@ -692,6 +1019,7 @@ def generate_sequence_group(
         row_seeds=row_seeds,
         critic=critic,
         for_eval=False,
+        adaptive_router=adaptive_router,
     )
     rewards = _grade_trajectories(adapter, trajs, ground_truth, verifier_fn)
     advs, has_var = normalize_group_advantages(rewards, mode=branch_cfg.advantage_mode)
@@ -736,6 +1064,7 @@ def generate_branched_group(
     generator: Optional[torch.Generator] = None,
     base_seed: Optional[int] = None,
     critic: Optional[ContextualBlockCritic] = None,
+    adaptive_router: Optional[AdaptiveBlockComputePolicy] = None,
 ) -> Tuple[List[TrainingBlockSample], List[Trajectory], RolloutBatchStats]:
     """Block-level KV-shared branching rollout group (main proposed method)."""
     g_root = int(branch_cfg.root_group_size)
@@ -760,6 +1089,7 @@ def generate_branched_group(
         row_seeds=root_seeds,
         critic=critic,
         for_eval=False,
+        adaptive_router=adaptive_router,
     )
     root_rewards = _grade_trajectories(adapter, roots, ground_truth, verifier_fn)
     root_advs, root_has_var = normalize_group_advantages(
@@ -836,6 +1166,7 @@ def generate_branched_group(
             row_seeds=br_seeds,
             critic=critic,
             for_eval=False,
+            adaptive_router=adaptive_router,
         )
         # Reconstruct FULL trajectories (parent prefix + branch suffix) BEFORE grading so
         # answers spanning the boundary (or code definitions in prefix) are graded accurately.

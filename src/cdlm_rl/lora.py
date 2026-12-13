@@ -282,6 +282,7 @@ def save_lora_checkpoint(
     include_old: bool = False,
     source: Literal["policy", "ema"] = "policy",
     include_ema: bool = False,
+    router: Optional[nn.Module] = None,
 ) -> Path:
     """Save compact LoRA-only checkpoint (~49MB in bf16 for Sigma-3B r=16)."""
     p = Path(path)
@@ -300,6 +301,10 @@ def save_lora_checkpoint(
         payload["critic"] = {
             k: v.detach().cpu().to(torch.bfloat16) for k, v in critic.state_dict().items()
         }
+    if router is not None:
+        payload["router"] = {
+            k: v.detach().cpu().float() for k, v in router.state_dict().items()
+        }
     tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
     torch.save(payload, tmp)
     os.replace(tmp, p)
@@ -310,11 +315,16 @@ def load_lora_checkpoint(
     path: Union[str, Path],
     model: nn.Module,
     critic: Optional[nn.Module] = None,
+    router: Optional[nn.Module] = None,
 ) -> Dict[str, Any]:
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     load_lora_state_dict(model, payload["lora"], sync_old_if_missing=True)
     if critic is not None and "critic" in payload:
         critic.load_state_dict(
             {k: v.to(dtype=next(critic.parameters()).dtype) for k, v in payload["critic"].items()}
+        )
+    if router is not None and "router" in payload:
+        router.load_state_dict(
+            {k: v.to(dtype=next(router.parameters()).dtype) for k, v in payload["router"].items()}
         )
     return payload.get("metadata", {})

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from cdlm_rl.adaptive_compute import build_adaptive_router
 from cdlm_rl.config import load_config
 from cdlm_rl.data import load_datasets
 from cdlm_rl.evaluator import evaluate_model
@@ -37,10 +38,16 @@ def main() -> None:
     cfg = load_config(args.config, overrides=overrides)
     adapter = load_sigma_model(cfg.model, cfg.lora)
 
+    router = (
+        build_adaptive_router(adapter.config, cfg.adaptive_compute, adapter.device)
+        if cfg.adaptive_compute.enabled
+        else None
+    )
+
     active_adapter = None
     step = 0
     if args.checkpoint:
-        meta = load_lora_checkpoint(args.checkpoint, adapter.model)
+        meta = load_lora_checkpoint(args.checkpoint, adapter.model, router=router)
         active_adapter = "policy"
         step = int(meta.get("step", 0))
 
@@ -62,6 +69,7 @@ def main() -> None:
         wall_time_sec=0.0,
         output_dir=out_dir,
         active_adapter=active_adapter,
+        adaptive_router=router,
     )
     print(f"Evaluation result: {metrics}")
 

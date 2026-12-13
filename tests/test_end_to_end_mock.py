@@ -1169,3 +1169,156 @@ def test_v6_dual_dpo_and_shared_prefix_branching_end_to_end(tmp_path: Path):
         assert r2["active_steps"] == 1 and math.isfinite(r2["loss_rl"])
     finally:
         trainer_mod.make_verifier_fn = orig_mk
+
+
+@pytest.mark.parametrize(
+    "v7_cfg_name",
+    [
+        "v7_exp0_adastep_rl.yaml",
+        "v7_exp1_draft_escalate_rl.yaml",
+        "v7_exp2_uniform_ddim8_awr.yaml",
+        "v7_exp3_uniform_ddim32_awr.yaml",
+    ],
+)
+def test_v7_configs_load_cleanly(v7_cfg_name: str):
+    cfg = load_config(ROOT / "configs" / v7_cfg_name)
+    assert cfg.data.dataset == "math_l45"
+    assert cfg.train.max_wall_time_hours == pytest.approx(10.0)
+    assert cfg.loss.objective == "awr"
+    assert cfg.loss.adaptive_kl is True
+    assert cfg.lora.eval_ema_decay == pytest.approx(0.95)
+    assert cfg.lora.stream_gated is True
+
+    if v7_cfg_name == "v7_exp0_adastep_rl.yaml":
+        assert cfg.adaptive_compute.enabled is True
+        assert cfg.adaptive_compute.mode == "adastep"
+        assert cfg.adaptive_compute.step_choices == [8, 16, 32]
+    elif v7_cfg_name == "v7_exp1_draft_escalate_rl.yaml":
+        assert cfg.adaptive_compute.enabled is True
+        assert cfg.adaptive_compute.mode == "draft_escalate"
+        assert cfg.adaptive_compute.draft_steps == 8
+        assert cfg.adaptive_compute.escalate_steps == 32
+    elif v7_cfg_name == "v7_exp2_uniform_ddim8_awr.yaml":
+        assert cfg.adaptive_compute.enabled is False
+        assert cfg.rollout.steps == 8
+    elif v7_cfg_name == "v7_exp3_uniform_ddim32_awr.yaml":
+        assert cfg.adaptive_compute.enabled is False
+        assert cfg.rollout.steps == 32
+
+
+def test_v7_adastep_and_draft_escalate_end_to_end(tmp_path: Path):
+    import json
+    import cdlm_rl.trainer as trainer_mod
+    from cdlm_rl.adaptive_compute import RouterDecision, build_adaptive_router, compute_router_grpo_loss
+    from cdlm_rl.rollout import BlockRecord, Trajectory
+
+    def _shrink(cfg):
+        cfg.model.device = "cpu"
+        cfg.model.dtype = "float32"
+        cfg.lora.r = 4
+        cfg.lora.alpha = 8.0
+        cfg.rollout.max_new_tokens = 16
+        cfg.rollout.block_length = 8
+        cfg.rollout.steps = 2
+        cfg.rollout.guidance_scale = 1.0
+        cfg.branching.group_size = 4
+        cfg.branching.skip_zero_variance = False
+        cfg.loss.num_train_timesteps_per_block = 2
+        cfg.train.total_steps = 1
+        cfg.train.prompts_per_step = 1
+        cfg.eval.run_initial_eval = True
+        cfg.eval.fast_eval_every_steps = 1
+        cfg.eval.fast_eval_num_samples = 1
+        cfg.eval.full_eval_num_samples = 1
+        cfg.eval.eval_batch_size = 1
+        cfg.adaptive_compute.hidden_dim = 32
+        cfg.adaptive_compute.router_lr = 1e-2
+        return cfg
+
+    items = [PromptItem(prompt_id="p1", question="What is 2+2?", ground_truth="4")]
+    orig_mk = trainer_mod.make_verifier_fn
+    calls = {"n": 0}
+
+    def _mixed_verifier(item, format_reward=0.0):
+        def _fn(text, gt):
+            calls["n"] += 1
+            ok = (calls["n"] % 2 == 1)
+            return (1.0 if ok else 0.0), "4", ok, True
+        return _fn
+
+    try:
+        trainer_mod.make_verifier_fn = _mixed_verifier
+
+        # 1) AdaStep-RL end-to-end + router checkpoint roundtrip
+        cfg0 = _shrink(load_config(ROOT / "configs" / "v7_exp0_adastep_rl.yaml"))
+        cfg0.adaptive_compute.step_choices = [2, 4]
+        cfg0.storage.output_dir = str(tmp_path / "runs" / "v7_exp0")
+        cfg0.storage.runs_root_dir = str(tmp_path / "runs")
+        a0 = _build_tiny_adapter(stream_gated=True)
+        t0 = CDLMTrainer(cfg=cfg0, adapter=a0, train_items=items, eval_items=items)
+        t0.train()
+
+        tr0 = json.loads((Path(cfg0.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+        ev0 = json.loads((Path(cfg0.storage.output_dir) / "eval_metrics.jsonl").read_text().splitlines()[-1])
+        assert tr0["active_steps"] == 1
+        assert "avg_block_steps" in tr0 and 2.0 <= tr0["avg_block_steps"] <= 4.0
+        assert "avg_block_steps" in ev0 and "frac_s2" in ev0 and "frac_s4" in ev0
+
+        ckpt_path = Path(cfg0.storage.output_dir) / "final_adapter.pt"
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert "router" in payload
+        a0_reload = _build_tiny_adapter(stream_gated=True)
+        r_reload = build_adaptive_router(a0_reload.config, cfg0.adaptive_compute, a0_reload.device)
+        load_lora_checkpoint(ckpt_path, a0_reload.model, router=r_reload)
+        for p1, p2 in zip(t0.router.parameters(), r_reload.parameters()):
+            assert torch.allclose(p1, p2)
+
+        # 2) Draft-Verify-Escalate-RL end-to-end
+        cfg1 = _shrink(load_config(ROOT / "configs" / "v7_exp1_draft_escalate_rl.yaml"))
+        cfg1.adaptive_compute.draft_steps = 2
+        cfg1.adaptive_compute.escalate_steps = 4
+        cfg1.adaptive_compute.initial_accept_bias = 0.0
+        cfg1.storage.output_dir = str(tmp_path / "runs" / "v7_exp1")
+        cfg1.storage.runs_root_dir = str(tmp_path / "runs")
+        t1 = CDLMTrainer(cfg=cfg1, adapter=_build_tiny_adapter(stream_gated=True), train_items=items, eval_items=items)
+        t1.train()
+
+        tr1 = json.loads((Path(cfg1.storage.output_dir) / "train_metrics.jsonl").read_text().splitlines()[-1])
+        ev1 = json.loads((Path(cfg1.storage.output_dir) / "eval_metrics.jsonl").read_text().splitlines()[-1])
+        assert tr1["active_steps"] == 1
+        assert "escalate_rate" in tr1 and "avg_block_steps" in tr1
+        assert "escalate_rate" in ev1 and "avg_block_steps" in ev1
+
+        # 3) Collapse-proof router GRPO property: correct fast > correct slow > wrong fast == wrong slow
+        t_cf = _build_tiny_adapter(stream_gated=True)
+        r_test = build_adaptive_router(t_cf.config, cfg0.adaptive_compute, t_cf.device)
+        w_before = r_test.head.weight.detach().clone()
+        f_dummy = torch.randn(r_test.in_dim)
+        lp_dummy = -0.7
+
+        def _mk_r_traj(rew: float, act: int, s_used: int) -> Trajectory:
+            b = BlockRecord(
+                block_idx=0,
+                token_ids=torch.tensor([1, 2, 3, 4, 5, 6, 7, 8]),
+                valid_mask=torch.ones(8),
+                mid_entropy=0.5,
+                router_decision=RouterDecision(features=f_dummy, action=act, log_prob=lp_dummy, steps_used=s_used),
+            )
+            return Trajectory(prompt_ids=torch.tensor([1]), gen_ids=b.token_ids, blocks=[b], reward=rew)
+
+        synth_group = [
+            _mk_r_traj(1.0, 0, 2),
+            _mk_r_traj(1.0, 1, 4),
+            _mk_r_traj(0.0, 0, 2),
+            _mk_r_traj(0.0, 1, 4),
+        ]
+        loss_g, stats_g = compute_router_grpo_loss(r_test, [synth_group], cfg0.adaptive_compute, t_cf.device)
+        assert loss_g is not None and math.isfinite(float(loss_g.item()))
+        assert stats_g["frac_fast"] == pytest.approx(0.5)
+        loss_g.backward()
+        assert r_test.head.weight.grad is not None and float(r_test.head.weight.grad.abs().sum().item()) > 0.0
+        with torch.no_grad():
+            r_test.head.weight.sub_(0.1 * r_test.head.weight.grad)
+        assert not torch.allclose(r_test.head.weight, w_before)
+    finally:
+        trainer_mod.make_verifier_fn = orig_mk

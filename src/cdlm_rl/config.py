@@ -117,6 +117,22 @@ class CriticConfig:
 
 
 @dataclass
+class AdaptiveComputeConfig:
+    enabled: bool = False
+    mode: str = "adastep"  # "adastep" or "draft_escalate"
+    step_choices: List[int] = field(default_factory=lambda: [8, 16, 32])
+    draft_steps: int = 8
+    escalate_steps: int = 32
+    hidden_dim: int = 256
+    nfe_penalty: float = 0.15  # collapse-proof: R = r * (1 - nfe_penalty * u_bar)
+    entropy_coef: float = 0.02
+    clip_eps: float = 0.2
+    router_lr: float = 3e-4
+    router_epochs: int = 2
+    initial_accept_bias: float = 0.7  # ~67% accept / 33% escalate initial prior for draft_escalate
+
+
+@dataclass
 class DataConfig:
     dataset: str = "math_l35"  # "math_l45", "math_l35", "gsm8k", "math", "mbpp", "mbpp_full", "humaneval", or "jsonl"
     cache_dir: str = "data"
@@ -178,6 +194,7 @@ class ExperimentConfig:
     branching: BranchingConfig = field(default_factory=BranchingConfig)
     loss: LossConfig = field(default_factory=LossConfig)
     critic: CriticConfig = field(default_factory=CriticConfig)
+    adaptive_compute: AdaptiveComputeConfig = field(default_factory=AdaptiveComputeConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
