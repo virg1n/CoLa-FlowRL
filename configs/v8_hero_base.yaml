@@ -35,11 +35,11 @@ rollout:
 branching:
   enabled: false
   group_size: 12
-  max_train_blocks_per_traj: 8
+  max_train_blocks_per_traj: 6
   advantage_mode: centered
   skip_zero_variance: true
   dynamic_sampling: true
-  max_resample_rounds: 3
+  max_resample_rounds: 2
 
 loss:
   objective: dual_dpo_rft
@@ -72,13 +72,13 @@ data:
 
 train:
   seed: 1042
-  total_steps: 400
+  total_steps: 250
   max_wall_time_hours: 10.0
-  prompts_per_step: 2
+  prompts_per_step: 1
   num_epochs: 1
-  lr: 2.5e-5
+  lr: 3.5e-5
   weight_decay: 0.01
-  warmup_steps: 15
+  warmup_steps: 10
   lr_scheduler: cosine
   max_grad_norm: 1.0
   log_every_steps: 1
