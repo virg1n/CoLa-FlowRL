@@ -54,7 +54,10 @@ class RolloutConfig:
     sampling_gamma_bounds: Optional[Tuple[float, float]] = None
     guidance_scale: float = 3.0
     score_temp: float = 0.5
-    last_step_sampling: str = "argmax"  # "argmax" or "softmax"
+    group_score_temps: Optional[List[float]] = None  # multi-temperature exploration across group members (train only)
+    last_step_sampling: str = "argmax"  # "argmax", "softmax", or "top_p"
+    last_step_temp: float = 1.0
+    last_step_top_p: float = 1.0
     eval_last_step_sampling: str = "argmax"
     eval_guidance_scale: Optional[float] = None
     eval_score_temp: Optional[float] = 0.3
@@ -78,6 +81,8 @@ class BranchingConfig:
     max_train_blocks_per_traj: int = 6  # subsample blocks per trajectory (0 = all); always keeps split block b*
     advantage_mode: str = "centered"  # exact zero-sum in [-1, 1] ("centered" or "grpo_balanced")
     skip_zero_variance: bool = True
+    dynamic_sampling: bool = False  # DAPO: resample prompts when group has 0% or 100% pass rate
+    max_resample_rounds: int = 3  # cap extra draws per rank so no GPU stalls DDP barrier
 
 
 @dataclass
@@ -172,6 +177,7 @@ class EvalConfig:
     full_eval_num_samples: int = 128
     eval_batch_size: int = 8
     eval_seed: int = 1234
+    num_rollouts: int = 1  # >1 enables avg@K / maj@K / pass@K (e.g., AIME24/25, AMC23)
     max_saved_sample_files: int = 3
     num_logged_samples: int = 10
 

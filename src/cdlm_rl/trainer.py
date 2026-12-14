@@ -21,6 +21,16 @@ from .adaptive_compute import (
 from .config import ExperimentConfig
 from .critic import ContextualBlockCritic
 from .data import PromptItem, encode_prompt_ids, load_datasets, make_verifier_fn
+from .dist_utils import (
+    DistContext,
+    all_reduce_sum_grads,
+    all_reduce_sum_scalar,
+    all_reduce_sum_vector,
+    barrier,
+    broadcast_int_flags,
+    broadcast_model_state,
+    is_main,
+)
 from .evaluator import evaluate_model
 from .lora import (
     count_parameters,
@@ -624,12 +634,16 @@ class CDLMTrainer:
         eval_items: Optional[List[PromptItem]] = None,
         critic: Optional[ContextualBlockCritic] = None,
         router: Optional[AdaptiveBlockComputePolicy] = None,
+        dist_ctx: Optional[DistContext] = None,
     ) -> None:
         self.cfg = cfg
         self.adapter = adapter
+        self.dist_ctx = dist_ctx if dist_ctx is not None else DistContext()
         self.output_dir = Path(cfg.storage.output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        cfg.save_yaml(self.output_dir / "config.yaml")
+        if is_main(self.dist_ctx):
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            cfg.save_yaml(self.output_dir / "config.yaml")
+        barrier(self.dist_ctx)
 
         if train_items is None or eval_items is None:
             loaded_train, loaded_eval = load_datasets(cfg.data)
@@ -638,6 +652,13 @@ class CDLMTrainer:
         else:
             self.train_items = train_items
             self.eval_items = eval_items
+
+        if self.dist_ctx.enabled and self.dist_ctx.world_size > 1 and len(self.train_items) >= self.dist_ctx.world_size:
+            self.rank_train_items = self.train_items[self.dist_ctx.rank :: self.dist_ctx.world_size]
+        else:
+            self.rank_train_items = list(self.train_items)
+        self._prompt_cursor = 0
+        self._data_epoch = 0
 
         if critic is not None:
             self.critic = critic
@@ -657,6 +678,8 @@ class CDLMTrainer:
             )
         else:
             self.router = None
+
+        broadcast_model_state(self.adapter.model, self.critic, self.router, self.dist_ctx)
 
         self.router_optimizer: Optional[torch.optim.Optimizer] = (
             torch.optim.AdamW(
@@ -686,9 +709,10 @@ class CDLMTrainer:
             warmup_steps=cfg.train.warmup_steps,
             mode=cfg.train.lr_scheduler,
         )
-        self.rng = random.Random(cfg.train.seed)
+        rank_seed = int(cfg.train.seed) + int(self.dist_ctx.rank) * 1009
+        self.rng = random.Random(rank_seed)
         self.torch_gen = torch.Generator(device=adapter.device)
-        self.torch_gen.manual_seed(cfg.train.seed)
+        self.torch_gen.manual_seed(rank_seed)
 
         self.start_step = 0
         self.active_steps = 0
@@ -700,11 +724,14 @@ class CDLMTrainer:
         self.current_cat_kl_coef = float(cfg.loss.cat_kl_coef)
         self.step0_per_id: Optional[Dict[str, bool]] = None
         self._last_router_groups: List[List[Any]] = []
+        self._last_dapo_attempts = 0
+        self._last_dapo_kept = 0
 
     def resume(self, ckpt_path: Path) -> None:
         meta = load_lora_checkpoint(
             ckpt_path, self.adapter.model, critic=self.critic, router=self.router
         )
+        broadcast_model_state(self.adapter.model, self.critic, self.router, self.dist_ctx)
         self.start_step = int(meta.get("step", 0))
         self.active_steps = int(meta.get("active_steps", 0))
         self.best_pass_at_1 = float(meta.get("best_pass_at_1", -1.0))
@@ -742,6 +769,7 @@ class CDLMTrainer:
             baseline_per_id=self.step0_per_id,
             out_per_id=per_id_capture,
             adaptive_router=self.router,
+            dist_ctx=self.dist_ctx,
         )
         if step == 0 and per_id_capture:
             self.step0_per_id = per_id_capture
@@ -758,7 +786,7 @@ class CDLMTrainer:
             self.best_pass_at_1 = metrics["pass_at_1"]
             should_save_best = True
 
-        if should_save_best:
+        if should_save_best and is_main(self.dist_ctx):
             save_lora_checkpoint(
                 self.output_dir / "best_adapter.pt",
                 self.adapter.model,
@@ -777,18 +805,33 @@ class CDLMTrainer:
                     "eval_adapter": eval_adapter,
                 },
             )
+        barrier(self.dist_ctx)
         return metrics
+
+    def _next_train_item(self) -> PromptItem:
+        if self._prompt_cursor >= len(self.rank_train_items):
+            self._data_epoch += 1
+            self._prompt_cursor = 0
+            epoch_rng = random.Random(
+                int(self.cfg.train.seed) + int(self.dist_ctx.rank) * 1009 + self._data_epoch * 97
+            )
+            epoch_rng.shuffle(self.rank_train_items)
+        item = self.rank_train_items[self._prompt_cursor]
+        self._prompt_cursor += 1
+        return item
 
     def _collect_step_samples(
         self,
         step: int,
     ) -> Tuple[List[TrainingBlockSample], RolloutBatchStats, float, float]:
         self.adapter.model.eval()
-        batch_size = max(1, int(self.cfg.train.prompts_per_step))
-        items = [
-            self.train_items[(step * batch_size + i) % len(self.train_items)]
-            for i in range(batch_size)
-        ]
+        target_prompts = max(1, int(self.cfg.train.prompts_per_step))
+        dynamic = bool(self.cfg.branching.dynamic_sampling)
+        max_attempts = (
+            target_prompts * (1 + max(0, int(self.cfg.branching.max_resample_rounds)))
+            if dynamic
+            else target_prompts
+        )
 
         all_samples: List[TrainingBlockSample] = []
         agg_stats = RolloutBatchStats()
@@ -798,8 +841,12 @@ class CDLMTrainer:
 
         rollout_critic = self.critic if (self.critic is not None and self.cfg.critic.use_for_branching) else None
         router_groups: List[List[Any]] = []
+        kept_informative = 0
+        attempts = 0
 
-        for item_idx, item in enumerate(items):
+        for item_idx in range(max_attempts):
+            item = self._next_train_item()
+            attempts += 1
             prompt_ids = encode_prompt_ids(
                 item,
                 self.adapter,
@@ -807,7 +854,12 @@ class CDLMTrainer:
                 add_bos=self.cfg.model.add_bos,
             )
             verifier = make_verifier_fn(item, format_reward=self.cfg.loss.format_reward)
-            base_seed = (step * 10007 + item_idx * 131 + int(self.cfg.train.seed)) % (2 ** 31)
+            base_seed = (
+                step * 100003
+                + int(self.dist_ctx.rank) * 1009
+                + item_idx * 131
+                + int(self.cfg.train.seed)
+            ) % (2 ** 31)
 
             if self.cfg.branching.enabled:
                 samples, trajs, st = generate_branched_group(
@@ -838,9 +890,6 @@ class CDLMTrainer:
                     adaptive_router=self.router,
                 )
 
-            router_groups.append(trajs)
-            next_traj_id += len(trajs) + 1
-            all_samples.extend(samples)
             agg_stats.rollout_tokens += st.rollout_tokens
             agg_stats.rollout_blocks += st.rollout_blocks
             agg_stats.rollout_nfe += st.rollout_nfe
@@ -851,21 +900,36 @@ class CDLMTrainer:
             rewards.extend(t.reward for t in trajs)
             correct_flags.extend(t.is_correct for t in trajs)
 
+            if st.active_groups > 0 or not self.cfg.branching.skip_zero_variance:
+                router_groups.append(trajs)
+                next_traj_id += len(trajs) + 1
+                all_samples.extend(samples)
+                if st.active_groups > 0:
+                    kept_informative += 1
+
+            if dynamic and kept_informative >= target_prompts:
+                break
+
         if self.cfg.loss.objective == "rft":
             all_samples = [s for s in all_samples if s.reward >= 0.5]
 
         self._last_router_groups = router_groups
+        self._last_dapo_attempts = attempts
+        self._last_dapo_kept = kept_informative
         mean_reward = sum(rewards) / max(len(rewards), 1)
         pass_rate = sum(int(c) for c in correct_flags) / max(len(correct_flags), 1)
         return all_samples, agg_stats, mean_reward, pass_rate
 
     def _optimize_dpo_step(self, samples: List[TrainingBlockSample]) -> Dict[str, float]:
+        device = self.adapter.device
         pairs = _build_contrastive_block_pairs(
             samples=samples,
             max_pairs_per_group=self.cfg.loss.max_pairs_per_group,
             rng=self.rng,
         )
-        if not pairs:
+        local_weight_sum = sum(pw for _, _, pw in pairs) if pairs else 0.0
+        global_weight_sum = all_reduce_sum_scalar(local_weight_sum, device, self.dist_ctx)
+        if global_weight_sum <= 0.0:
             return {
                 "loss_rl": 0.0,
                 "loss_cat_kl": 0.0,
@@ -877,7 +941,6 @@ class CDLMTrainer:
             }
 
         self.adapter.model.train()
-        device = self.adapter.device
         embedding_matrix = self.adapter.embedding_matrix()
         steps_contract = int(self.adapter.native_nfe or self.cfg.rollout.steps)
         gamma_grid = self.adapter.get_gamma_grid(
@@ -896,7 +959,7 @@ class CDLMTrainer:
                 if prev is None or int(s.prefix_gen_ids.numel()) > int(prev.prefix_gen_ids.numel()):
                     needed_trajs[s.traj_id] = s
 
-        total_weight_sum = sum(pw for _, _, pw in pairs)
+        total_weight_sum = global_weight_sum
         accum_metrics = {
             "loss_rl": 0.0,
             "loss_cat_kl": 0.0,
@@ -991,6 +1054,7 @@ class CDLMTrainer:
             if require_clean_grad and acc_clean_loss is not None:
                 acc_clean_loss.backward()
 
+            all_reduce_sum_grads(all_trainable, device, self.dist_ctx)
             grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                 all_trainable, max_norm=float(self.cfg.train.max_grad_norm)
             )
@@ -999,7 +1063,11 @@ class CDLMTrainer:
 
         self.scheduler.step()
         num_epochs = max(1, int(self.cfg.train.num_epochs))
-        out = {k: v / num_epochs for k, v in accum_metrics.items()}
+        metric_keys = ("loss_rl", "loss_cat_kl", "loss_l2_ref", "loss_critic", "delta_x_norm")
+        reduced = all_reduce_sum_vector(
+            [accum_metrics[k] / num_epochs for k in metric_keys], device, self.dist_ctx
+        )
+        out = {k: v for k, v in zip(metric_keys, reduced)}
         out["grad_norm"] = grad_norm_val
         out["did_update"] = 1.0
         return out
@@ -1007,7 +1075,10 @@ class CDLMTrainer:
     def _optimize_step(self, samples: List[TrainingBlockSample]) -> Dict[str, float]:
         if self.cfg.loss.objective in ("dpo_rft", "dual_dpo_rft"):
             return self._optimize_dpo_step(samples)
-        if not samples:
+        device = self.adapter.device
+        local_weight_sum = sum(float(s.sample_weight) for s in samples) if samples else 0.0
+        global_weight_sum = all_reduce_sum_scalar(local_weight_sum, device, self.dist_ctx)
+        if global_weight_sum <= 0.0:
             return {
                 "loss_rl": 0.0,
                 "loss_cat_kl": 0.0,
@@ -1019,7 +1090,6 @@ class CDLMTrainer:
             }
 
         self.adapter.model.train()
-        device = self.adapter.device
         embedding_matrix = self.adapter.embedding_matrix()
         steps_contract = int(self.adapter.native_nfe or self.cfg.rollout.steps)
         gamma_grid = self.adapter.get_gamma_grid(
@@ -1035,7 +1105,7 @@ class CDLMTrainer:
         for s in samples:
             by_traj[s.traj_id].append(s)
 
-        total_weight_sum = sum(float(s.sample_weight) for s in samples)
+        total_weight_sum = global_weight_sum
         accum_metrics = {
             "loss_rl": 0.0,
             "loss_cat_kl": 0.0,
@@ -1153,6 +1223,7 @@ class CDLMTrainer:
                         for k, v in m_b.items():
                             accum_metrics[k] += v
 
+            all_reduce_sum_grads(all_trainable, device, self.dist_ctx)
             grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                 all_trainable, max_norm=float(self.cfg.train.max_grad_norm)
             )
@@ -1161,12 +1232,17 @@ class CDLMTrainer:
 
         self.scheduler.step()
         num_epochs = max(1, int(self.cfg.train.num_epochs))
-        out = {k: v / num_epochs for k, v in accum_metrics.items()}
+        metric_keys = ("loss_rl", "loss_cat_kl", "loss_l2_ref", "loss_critic", "delta_x_norm")
+        reduced = all_reduce_sum_vector(
+            [accum_metrics[k] / num_epochs for k in metric_keys], device, self.dist_ctx
+        )
+        out = {k: v for k, v in zip(metric_keys, reduced)}
         out["grad_norm"] = grad_norm_val
+        out["did_update"] = 1.0
         return out
 
     def _optimize_router_step(self, traj_groups: List[List[Any]]) -> Dict[str, float]:
-        if self.router is None or self.router_optimizer is None or not traj_groups:
+        if self.router is None or self.router_optimizer is None:
             return {
                 "router_loss": 0.0,
                 "router_entropy": 0.0,
@@ -1175,35 +1251,54 @@ class CDLMTrainer:
             }
         self.router.train()
         epochs = max(1, int(self.cfg.adaptive_compute.router_epochs))
-        last_stats: Dict[str, float] = {}
+        last_stats: Dict[str, float] = {
+            "router_loss": 0.0,
+            "router_entropy": 0.0,
+            "avg_block_steps": 0.0,
+            "escalate_rate": 0.0,
+        }
+        router_params = list(self.router.parameters())
+        device = self.adapter.device
         for _ in range(epochs):
             self.router_optimizer.zero_grad(set_to_none=True)
-            loss_r, stats_r = compute_router_grpo_loss(
-                router=self.router,
-                traj_groups=traj_groups,
-                cfg=self.cfg.adaptive_compute,
-                device=self.adapter.device,
+            loss_r, stats_r = (
+                compute_router_grpo_loss(
+                    router=self.router,
+                    traj_groups=traj_groups,
+                    cfg=self.cfg.adaptive_compute,
+                    device=device,
+                )
+                if traj_groups
+                else (None, last_stats)
             )
             last_stats = stats_r
-            if loss_r is None:
+            has_local = 1.0 if loss_r is not None else 0.0
+            has_any = all_reduce_sum_scalar(has_local, device, self.dist_ctx)
+            if has_any <= 0.0:
                 break
-            loss_r.backward()
-            torch.nn.utils.clip_grad_norm_(self.router.parameters(), max_norm=1.0)
+            if loss_r is not None:
+                (loss_r / float(self.dist_ctx.world_size)).backward()
+            all_reduce_sum_grads(router_params, device, self.dist_ctx)
+            torch.nn.utils.clip_grad_norm_(router_params, max_norm=1.0)
             self.router_optimizer.step()
         self.router.eval()
         return last_stats
 
     def train(self) -> Dict[str, Any]:
         trainable_params, total_params = count_parameters(self.adapter.model)
-        print(
-            f"[{self.cfg.name}] Starting training | trainable={trainable_params:,} / total={total_params:,} "
-            f"| stream_gated={self.cfg.lora.stream_gated} | branching={self.cfg.branching.enabled} "
-            f"| objective={self.cfg.loss.objective} | cat_kl={self.cfg.loss.cat_kl_coef}"
-        )
+        if is_main(self.dist_ctx):
+            print(
+                f"[{self.cfg.name}] Starting training | world={self.dist_ctx.world_size} "
+                f"| trainable={trainable_params:,} / total={total_params:,} "
+                f"| stream_gated={self.cfg.lora.stream_gated} | branching={self.cfg.branching.enabled} "
+                f"| dapo={self.cfg.branching.dynamic_sampling} "
+                f"| objective={self.cfg.loss.objective} | cat_kl={self.cfg.loss.cat_kl_coef}"
+            )
 
         wall_start = time.time()
         last_full_eval_time = wall_start
         full_eval_interval_sec = float(self.cfg.eval.full_eval_every_hours) * 3600.0
+        device = self.adapter.device
 
         last_eval_metrics: Optional[Dict[str, Any]] = None
         if self.cfg.eval.run_initial_eval and self.start_step == 0:
@@ -1211,9 +1306,10 @@ class CDLMTrainer:
             last_eval_metrics = self._run_eval_and_save_best(
                 step=0, wall_time_sec=0.0, mode=init_mode
             )
-            print(
-                f"[{self.cfg.name}] Step 0 {init_mode} eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
-            )
+            if is_main(self.dist_ctx):
+                print(
+                    f"[{self.cfg.name}] Step 0 {init_mode} eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                )
 
         last_completed_step = self.start_step
         stop_paths = [
@@ -1222,33 +1318,75 @@ class CDLMTrainer:
         ]
 
         for step in range(self.start_step + 1, self.cfg.train.total_steps + 1):
-            if any(sp.exists() for sp in stop_paths):
-                print(f"[{self.cfg.name}] STOP file detected at step {last_completed_step}; exiting gracefully.")
+            stop_reason = ""
+            stop_flag = 0
+            if is_main(self.dist_ctx):
+                if any(sp.exists() for sp in stop_paths):
+                    stop_flag = 1
+                    stop_reason = f"STOP file detected at step {last_completed_step}"
+                elif (
+                    self.cfg.train.max_wall_time_hours > 0.0
+                    and (time.time() - wall_start) >= float(self.cfg.train.max_wall_time_hours) * 3600.0
+                ):
+                    stop_flag = 2
+                    stop_reason = (
+                        f"Reached max_wall_time_hours={self.cfg.train.max_wall_time_hours:.2f} "
+                        f"at step {last_completed_step}"
+                    )
+            [stop_flag] = broadcast_int_flags([stop_flag], device, self.dist_ctx)
+            if stop_flag > 0:
+                if is_main(self.dist_ctx):
+                    print(f"[{self.cfg.name}] {stop_reason}; exiting gracefully.")
                 break
-            if (
-                self.cfg.train.max_wall_time_hours > 0.0
-                and (time.time() - wall_start) >= float(self.cfg.train.max_wall_time_hours) * 3600.0
-            ):
-                print(
-                    f"[{self.cfg.name}] Reached max_wall_time_hours={self.cfg.train.max_wall_time_hours:.2f} "
-                    f"at step {last_completed_step}; exiting gracefully."
-                )
-                break
+
             step_start = time.time()
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
 
-            # Snapshot / EMA update of old adapter pi_old before rollouts.
+            # Snapshot / EMA update of old adapter pi_old before rollouts (identical on all ranks).
             sync_old_adapter(self.adapter.model, ema_decay=self.cfg.lora.ema_decay)
 
-            samples, stats, mean_reward, pass_rate = self._collect_step_samples(step - 1)
-            self.cum_rollout_tokens += stats.rollout_tokens
-            self.cum_rollout_blocks += stats.rollout_blocks
-            self.cum_rollout_nfe += stats.rollout_nfe
+            samples, stats, local_mean_r, local_pass = self._collect_step_samples(step - 1)
+            local_trajs = max(stats.num_roots + stats.num_branches, 1)
+            vec = all_reduce_sum_vector(
+                [
+                    float(stats.rollout_tokens),
+                    float(stats.rollout_blocks),
+                    float(stats.rollout_nfe),
+                    float(stats.num_roots),
+                    float(stats.num_branches),
+                    float(stats.active_groups),
+                    float(stats.total_groups),
+                    float(len(samples)),
+                    float(self._last_dapo_attempts),
+                    float(self._last_dapo_kept),
+                    float(local_mean_r * local_trajs),
+                    float(local_pass * local_trajs),
+                    float(local_trajs),
+                ],
+                device,
+                self.dist_ctx,
+            )
+            g_tokens = int(vec[0])
+            g_blocks = int(vec[1])
+            g_nfe = int(vec[2])
+            g_roots = int(vec[3])
+            g_branches = int(vec[4])
+            g_active_groups = int(vec[5])
+            g_total_groups = int(vec[6])
+            g_num_train_blocks = int(vec[7])
+            g_dapo_attempts = int(vec[8])
+            g_dapo_kept = int(vec[9])
+            mean_reward = vec[10] / max(vec[12], 1.0)
+            pass_rate = vec[11] / max(vec[12], 1.0)
+
+            self.cum_rollout_tokens += g_tokens
+            self.cum_rollout_blocks += g_blocks
+            self.cum_rollout_nfe += g_nfe
 
             opt_metrics = self._optimize_step(samples)
             router_metrics = self._optimize_router_step(self._last_router_groups)
-            did_update = opt_metrics.get("did_update", 1.0 if samples else 0.0) > 0.0
+            did_update = opt_metrics.get("did_update", 1.0 if g_num_train_blocks > 0 else 0.0) > 0.0
             if did_update:
                 self.active_steps += 1
                 if self.cfg.lora.eval_ema_decay > 0.0:
@@ -1277,116 +1415,138 @@ class CDLMTrainer:
                 if torch.cuda.is_available()
                 else 0.0
             )
-            active_frac = stats.active_groups / max(stats.total_groups, 1)
+            active_frac = g_active_groups / max(g_total_groups, 1)
 
-            row = {
-                "step": step,
-                "active_steps": self.active_steps,
-                "wall_time_sec": round(wall_time, 2),
-                "wall_time_hours": round(wall_time / 3600.0, 4),
-                "mean_reward": round(mean_reward, 4),
-                "rollout_pass_rate": round(pass_rate, 4),
-                "active_groups_frac": round(active_frac, 4),
-                "num_train_blocks": len(samples),
-                "num_roots": stats.num_roots,
-                "num_branches": stats.num_branches,
-                "loss_rl": round(opt_metrics["loss_rl"], 6),
-                "loss_cat_kl": round(opt_metrics["loss_cat_kl"], 6),
-                "loss_l2_ref": round(opt_metrics["loss_l2_ref"], 6),
-                "loss_critic": round(opt_metrics["loss_critic"], 6),
-                "delta_x_norm": round(opt_metrics["delta_x_norm"], 6),
-                "grad_norm": round(opt_metrics["grad_norm"], 4),
-                "cat_kl_coef": round(self.current_cat_kl_coef, 5),
-                "lr": self.optimizer.param_groups[0]["lr"],
-                "cum_rollout_tokens": self.cum_rollout_tokens,
-                "cum_rollout_blocks": self.cum_rollout_blocks,
-                "cum_rollout_nfe": self.cum_rollout_nfe,
-                "step_time_sec": round(step_time, 2),
-                "vram_peak_gb": round(vram_gb, 2),
-            }
-            if self.router is not None:
-                row["avg_block_steps"] = round(router_metrics.get("avg_block_steps", 0.0), 3)
-                row["escalate_rate"] = round(router_metrics.get("escalate_rate", 0.0), 4)
-                row["router_entropy"] = round(router_metrics.get("router_entropy", 0.0), 4)
-                row["router_loss"] = round(router_metrics.get("router_loss", 0.0), 5)
-            with (self.output_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row) + "\n")
+            if is_main(self.dist_ctx):
+                row: Dict[str, Any] = {
+                    "step": step,
+                    "active_steps": self.active_steps,
+                    "world_size": self.dist_ctx.world_size,
+                    "wall_time_sec": round(wall_time, 2),
+                    "wall_time_hours": round(wall_time / 3600.0, 4),
+                    "mean_reward": round(mean_reward, 4),
+                    "rollout_pass_rate": round(pass_rate, 4),
+                    "active_groups_frac": round(active_frac, 4),
+                    "num_train_blocks": g_num_train_blocks,
+                    "num_roots": g_roots,
+                    "num_branches": g_branches,
+                    "loss_rl": round(opt_metrics["loss_rl"], 6),
+                    "loss_cat_kl": round(opt_metrics["loss_cat_kl"], 6),
+                    "loss_l2_ref": round(opt_metrics["loss_l2_ref"], 6),
+                    "loss_critic": round(opt_metrics["loss_critic"], 6),
+                    "delta_x_norm": round(opt_metrics["delta_x_norm"], 6),
+                    "grad_norm": round(opt_metrics["grad_norm"], 4),
+                    "cat_kl_coef": round(self.current_cat_kl_coef, 5),
+                    "lr": self.optimizer.param_groups[0]["lr"],
+                    "cum_rollout_tokens": self.cum_rollout_tokens,
+                    "cum_rollout_blocks": self.cum_rollout_blocks,
+                    "cum_rollout_nfe": self.cum_rollout_nfe,
+                    "step_time_sec": round(step_time, 2),
+                    "vram_peak_gb": round(vram_gb, 2),
+                }
+                if self.cfg.branching.dynamic_sampling:
+                    row["dapo_attempts"] = g_dapo_attempts
+                    row["dapo_kept"] = g_dapo_kept
+                    row["dapo_keep_rate"] = round(g_dapo_kept / max(g_dapo_attempts, 1), 4)
+                if self.router is not None:
+                    row["avg_block_steps"] = round(router_metrics.get("avg_block_steps", 0.0), 3)
+                    row["escalate_rate"] = round(router_metrics.get("escalate_rate", 0.0), 4)
+                    row["router_entropy"] = round(router_metrics.get("router_entropy", 0.0), 4)
+                    row["router_loss"] = round(router_metrics.get("router_loss", 0.0), 5)
+                with (self.output_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row) + "\n")
 
-            if step % max(1, int(self.cfg.train.log_every_steps)) == 0:
-                kl_c_str = f" kl_c={self.current_cat_kl_coef:.3f}" if self.cfg.loss.adaptive_kl else ""
-                r_str = (
-                    f" r_steps={router_metrics.get('avg_block_steps', 0.0):.1f}"
-                    if self.router is not None
-                    else ""
+                if step % max(1, int(self.cfg.train.log_every_steps)) == 0:
+                    kl_c_str = f" kl_c={self.current_cat_kl_coef:.3f}" if self.cfg.loss.adaptive_kl else ""
+                    r_str = (
+                        f" r_steps={router_metrics.get('avg_block_steps', 0.0):.1f}"
+                        if self.router is not None
+                        else ""
+                    )
+                    dapo_str = (
+                        f" dapo={g_dapo_kept}/{g_dapo_attempts}"
+                        if self.cfg.branching.dynamic_sampling
+                        else ""
+                    )
+                    print(
+                        f"[{self.cfg.name}] step={step}/{self.cfg.train.total_steps} "
+                        f"r={mean_reward:.3f} pass={pass_rate:.3f}{dapo_str} "
+                        f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f}{kl_c_str}{r_str} "
+                        f"toks={self.cum_rollout_tokens} dt={step_time:.1f}s"
+                    )
+
+            # Rank-0-synchronized periodic evaluation trigger (prevents wall-clock rank skew).
+            eval_flag = 0
+            if is_main(self.dist_ctx):
+                now = time.time()
+                due_full_wall = (
+                    full_eval_interval_sec > 0 and (now - last_full_eval_time) >= full_eval_interval_sec
                 )
-                print(
-                    f"[{self.cfg.name}] step={step}/{self.cfg.train.total_steps} "
-                    f"r={mean_reward:.3f} pass={pass_rate:.3f} "
-                    f"loss_rl={opt_metrics['loss_rl']:.4f} kl={opt_metrics['loss_cat_kl']:.4f}{kl_c_str}{r_str} "
-                    f"toks={self.cum_rollout_tokens} dt={step_time:.1f}s"
+                due_full_step = (
+                    self.cfg.eval.full_eval_every_steps > 0
+                    and step % self.cfg.eval.full_eval_every_steps == 0
                 )
+                due_fast = (
+                    self.cfg.eval.fast_eval_every_steps > 0
+                    and step % self.cfg.eval.fast_eval_every_steps == 0
+                )
+                if due_full_wall or due_full_step:
+                    eval_flag = 2
+                elif due_fast:
+                    eval_flag = 1
+            [eval_flag] = broadcast_int_flags([eval_flag], device, self.dist_ctx)
 
-            # Dual-trigger periodic evaluation: wall-clock (default 3h) + fast step probe.
-            now = time.time()
-            due_full_wall = (
-                full_eval_interval_sec > 0 and (now - last_full_eval_time) >= full_eval_interval_sec
-            )
-            due_full_step = (
-                self.cfg.eval.full_eval_every_steps > 0
-                and step % self.cfg.eval.full_eval_every_steps == 0
-            )
-            due_fast = (
-                self.cfg.eval.fast_eval_every_steps > 0
-                and step % self.cfg.eval.fast_eval_every_steps == 0
-            )
-
-            if due_full_wall or due_full_step:
+            if eval_flag == 2:
                 last_eval_metrics = self._run_eval_and_save_best(
-                    step=step, wall_time_sec=now - wall_start, mode="full"
+                    step=step, wall_time_sec=time.time() - wall_start, mode="full"
                 )
                 last_full_eval_time = time.time()
-                print(
-                    f"[{self.cfg.name}] Step {step} FULL eval ({last_eval_metrics['wall_time_hours']:.2f}h): "
-                    f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
-                )
-            elif due_fast:
+                if is_main(self.dist_ctx):
+                    print(
+                        f"[{self.cfg.name}] Step {step} FULL eval ({last_eval_metrics['wall_time_hours']:.2f}h): "
+                        f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                    )
+            elif eval_flag == 1:
                 last_eval_metrics = self._run_eval_and_save_best(
-                    step=step, wall_time_sec=now - wall_start, mode="fast"
+                    step=step, wall_time_sec=time.time() - wall_start, mode="fast"
                 )
-                print(
-                    f"[{self.cfg.name}] Step {step} fast eval: "
-                    f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
-                )
+                if is_main(self.dist_ctx):
+                    print(
+                        f"[{self.cfg.name}] Step {step} fast eval: "
+                        f"pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                    )
 
-            # Rolling compact LoRA checkpointing + <10GB disk guard.
+            # Rolling compact LoRA checkpointing + <10GB disk guard (rank 0 only).
             if (
                 self.cfg.storage.save_every_steps > 0
                 and step % self.cfg.storage.save_every_steps == 0
             ):
-                save_lora_checkpoint(
-                    self.output_dir / f"ckpt_step_{step:06d}.pt",
-                    self.adapter.model,
-                    critic=self.critic,
-                    include_ema=(self.cfg.lora.eval_ema_decay > 0.0),
-                    router=self.router,
-                    metadata={
-                        "step": step,
-                        "active_steps": self.active_steps,
-                        "best_pass_at_1": self.best_pass_at_1,
-                        "best_full_pass_at_1": self.best_full_pass_at_1,
-                        "cum_rollout_tokens": self.cum_rollout_tokens,
-                        "cum_rollout_blocks": self.cum_rollout_blocks,
-                        "cum_rollout_nfe": self.cum_rollout_nfe,
-                        "cat_kl_coef": self.current_cat_kl_coef,
-                    },
-                )
-                _prune_run_checkpoints(
-                    self.output_dir, max_keep=int(self.cfg.storage.max_checkpoints_to_keep)
-                )
-                enforce_disk_budget(
-                    Path(self.cfg.storage.runs_root_dir),
-                    max_total_gb=float(self.cfg.storage.max_total_runs_gb),
-                )
+                if is_main(self.dist_ctx):
+                    save_lora_checkpoint(
+                        self.output_dir / f"ckpt_step_{step:06d}.pt",
+                        self.adapter.model,
+                        critic=self.critic,
+                        include_ema=(self.cfg.lora.eval_ema_decay > 0.0),
+                        router=self.router,
+                        metadata={
+                            "step": step,
+                            "active_steps": self.active_steps,
+                            "best_pass_at_1": self.best_pass_at_1,
+                            "best_full_pass_at_1": self.best_full_pass_at_1,
+                            "cum_rollout_tokens": self.cum_rollout_tokens,
+                            "cum_rollout_blocks": self.cum_rollout_blocks,
+                            "cum_rollout_nfe": self.cum_rollout_nfe,
+                            "cat_kl_coef": self.current_cat_kl_coef,
+                        },
+                    )
+                    _prune_run_checkpoints(
+                        self.output_dir, max_keep=int(self.cfg.storage.max_checkpoints_to_keep)
+                    )
+                    enforce_disk_budget(
+                        Path(self.cfg.storage.runs_root_dir),
+                        max_total_gb=float(self.cfg.storage.max_total_runs_gb),
+                    )
+                barrier(self.dist_ctx)
             last_completed_step = step
 
         # Final save & eval at completion (or graceful STOP).
@@ -1399,35 +1559,38 @@ class CDLMTrainer:
                 wall_time_sec=time.time() - wall_start,
                 mode="full",
             )
-            print(
-                f"[{self.cfg.name}] Final eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
-            )
+            if is_main(self.dist_ctx):
+                print(
+                    f"[{self.cfg.name}] Final eval: pass@1={last_eval_metrics['pass_at_1']:.4f}"
+                )
 
-        final_source = (
-            "ema" if (self.cfg.lora.eval_ema_decay > 0.0 and self.active_steps > 0) else "policy"
-        )
-        save_lora_checkpoint(
-            self.output_dir / "final_adapter.pt",
-            self.adapter.model,
-            critic=self.critic,
-            source=final_source,
-            router=self.router,
-            metadata={
-                "step": last_completed_step,
-                "active_steps": self.active_steps,
-                "best_pass_at_1": self.best_pass_at_1,
-                "best_full_pass_at_1": self.best_full_pass_at_1,
-                "cum_rollout_tokens": self.cum_rollout_tokens,
-                "cum_rollout_blocks": self.cum_rollout_blocks,
-                "cum_rollout_nfe": self.cum_rollout_nfe,
-                "cat_kl_coef": self.current_cat_kl_coef,
-                "eval_adapter": final_source,
-            },
-        )
-        enforce_disk_budget(
-            Path(self.cfg.storage.runs_root_dir),
-            max_total_gb=float(self.cfg.storage.max_total_runs_gb),
-        )
+        if is_main(self.dist_ctx):
+            final_source = (
+                "ema" if (self.cfg.lora.eval_ema_decay > 0.0 and self.active_steps > 0) else "policy"
+            )
+            save_lora_checkpoint(
+                self.output_dir / "final_adapter.pt",
+                self.adapter.model,
+                critic=self.critic,
+                source=final_source,
+                router=self.router,
+                metadata={
+                    "step": last_completed_step,
+                    "active_steps": self.active_steps,
+                    "best_pass_at_1": self.best_pass_at_1,
+                    "best_full_pass_at_1": self.best_full_pass_at_1,
+                    "cum_rollout_tokens": self.cum_rollout_tokens,
+                    "cum_rollout_blocks": self.cum_rollout_blocks,
+                    "cum_rollout_nfe": self.cum_rollout_nfe,
+                    "cat_kl_coef": self.current_cat_kl_coef,
+                    "eval_adapter": final_source,
+                },
+            )
+            enforce_disk_budget(
+                Path(self.cfg.storage.runs_root_dir),
+                max_total_gb=float(self.cfg.storage.max_total_runs_gb),
+            )
+        barrier(self.dist_ctx)
         return {
             "final_step": last_completed_step,
             "best_pass_at_1": self.best_pass_at_1,

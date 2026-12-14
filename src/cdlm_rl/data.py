@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -136,6 +137,54 @@ def _try_load_ebg_local(
             if tr_p.is_file() and ev_p.is_file():
                 return _read_jsonl(tr_p), _read_jsonl(ev_p)
     return None
+
+
+def _extract_hf_math_row(ex: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Defensively extract (question, ground_truth) from flat or chat-list HF math schemas."""
+    q_raw = ex.get("problem")
+    if q_raw is None:
+        q_raw = ex.get("question")
+    if q_raw is None and isinstance(ex.get("prompt"), list):
+        # Handle BytedTsinghua-SIA/DAPO-Math-17k chat-list prompt schema.
+        for msg in ex["prompt"]:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                q_raw = str(msg.get("content", ""))
+                break
+        if q_raw is None and ex["prompt"]:
+            first = ex["prompt"][0]
+            q_raw = str(first.get("content", "")) if isinstance(first, dict) else str(first)
+    elif q_raw is None and ex.get("prompt") is not None:
+        q_raw = str(ex["prompt"])
+
+    if not q_raw:
+        return None, None
+    q_str = str(q_raw).strip()
+    # Strip DAPO-Math-17k wrapper boilerplate if present so our Sigma chat template stays clean.
+    dapo_prefix = "Solve the following math problem step by step. The last line of your response should be of the form Answer: $Answer (without quotes) where $Answer is the answer to the problem."
+    if q_str.startswith(dapo_prefix):
+        q_str = q_str[len(dapo_prefix) :].strip()
+    dapo_suffix = 'Remember to put your answer on its own line after "Answer:".'
+    if q_str.endswith(dapo_suffix):
+        q_str = q_str[: -len(dapo_suffix)].strip()
+
+    ans_raw = ex.get("answer")
+    if ans_raw is None:
+        ans_raw = ex.get("ground_truth")
+    if ans_raw is None and isinstance(ex.get("reward_model"), dict):
+        ans_raw = ex["reward_model"].get("ground_truth")
+    if ans_raw is None and ex.get("solution"):
+        from .verifiers.math_verifier import extract_predicted_answer
+
+        extracted, _ = extract_predicted_answer(str(ex["solution"]))
+        ans_raw = extracted or str(ex["solution"])
+
+    if ans_raw is None:
+        return None, None
+    return q_str, str(ans_raw).strip()
+
+
+def _normalize_q(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def _load_or_cache_hf_dataset(
@@ -289,6 +338,143 @@ def _load_or_cache_hf_dataset(
                     },
                 }
             )
+    elif name == "aime24":
+        ds = None
+        for repo_id, split in (("HuggingFaceH4/aime_2024", "train"), ("math-ai/aime24", "test")):
+            try:
+                ds = load_dataset(repo_id, split=split)
+                break
+            except Exception:
+                continue
+        if ds is None:
+            raise RuntimeError("Could not load AIME 2024 from HuggingFaceH4/aime_2024 or math-ai/aime24")
+        for idx, ex in enumerate(ds):
+            q, a = _extract_hf_math_row(ex)
+            if q and a is not None:
+                eval_rows.append(
+                    {
+                        "prompt_id": f"aime24_{idx}",
+                        "question": q,
+                        "ground_truth": a,
+                        "task_type": "math",
+                    }
+                )
+    elif name == "aime25":
+        ds_list: List[Any] = []
+        try:
+            ds_list = [load_dataset("math-ai/aime25", split="test")]
+        except Exception:
+            try:
+                ds_list = [
+                    load_dataset("opencompass/AIME2025", "AIME2025-I", split="test"),
+                    load_dataset("opencompass/AIME2025", "AIME2025-II", split="test"),
+                ]
+            except Exception:
+                try:
+                    ds_list = [load_dataset("yentinglin/aime_2025", split="train")]
+                except Exception as exc:
+                    raise RuntimeError("Could not load AIME 2025 from known HF repos") from exc
+        idx = 0
+        for sub_ds in ds_list:
+            for ex in sub_ds:
+                q, a = _extract_hf_math_row(ex)
+                if q and a is not None:
+                    eval_rows.append(
+                        {
+                            "prompt_id": f"aime25_{idx}",
+                            "question": q,
+                            "ground_truth": a,
+                            "task_type": "math",
+                        }
+                    )
+                    idx += 1
+    elif name == "amc23":
+        ds = None
+        for repo_id, split in (("math-ai/amc23", "test"), ("zwhe99/amc23", "test")):
+            try:
+                ds = load_dataset(repo_id, split=split)
+                break
+            except Exception:
+                continue
+        if ds is None:
+            raise RuntimeError("Could not load AMC 23 from math-ai/amc23 or zwhe99/amc23")
+        for idx, ex in enumerate(ds):
+            q, a = _extract_hf_math_row(ex)
+            if q and a is not None:
+                eval_rows.append(
+                    {
+                        "prompt_id": f"amc23_{idx}",
+                        "question": q,
+                        "ground_truth": a,
+                        "task_type": "math",
+                    }
+                )
+    elif name == "math_dapo_mix":
+        ds_eval = load_dataset("HuggingFaceH4/MATH-500", split="test")
+        eval_norm: set[str] = set()
+        for idx, ex in enumerate(ds_eval):
+            q_str = str(ex["problem"])
+            eval_norm.add(_normalize_q(q_str))
+            eval_rows.append(
+                {
+                    "prompt_id": f"math500_{idx}",
+                    "question": q_str,
+                    "ground_truth": str(ex["answer"]),
+                    "task_type": "math",
+                }
+            )
+
+        seen_q: set[str] = set(eval_norm)
+        try:
+            ds_math = load_dataset("qwedsacf/competition_math", split="train")
+        except Exception:
+            ds_math = load_dataset("EleutherAI/hendrycks_math", "all", split="train")
+        for idx, ex in enumerate(ds_math):
+            lvl_raw = str(ex.get("level", ""))
+            lvl = int(lvl_raw.split()[-1]) if lvl_raw.split()[-1:] and lvl_raw.split()[-1].isdigit() else None
+            if lvl not in (3, 4, 5):
+                continue
+            q, a = _extract_hf_math_row(ex)
+            if not q or a is None:
+                continue
+            nq = _normalize_q(q)
+            if nq in seen_q:
+                continue
+            seen_q.add(nq)
+            train_rows.append(
+                {
+                    "prompt_id": f"math_l35_{idx}",
+                    "question": q,
+                    "ground_truth": a,
+                    "task_type": "math",
+                    "level": lvl,
+                }
+            )
+
+        try:
+            ds_dapo = load_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train")
+            dapo_added = 0
+            for idx, ex in enumerate(ds_dapo):
+                if dapo_added >= 8000:
+                    break
+                q, a = _extract_hf_math_row(ex)
+                if not q or a is None:
+                    continue
+                nq = _normalize_q(q)
+                if nq in seen_q:
+                    continue
+                seen_q.add(nq)
+                train_rows.append(
+                    {
+                        "prompt_id": f"dapo_{idx}",
+                        "question": q,
+                        "ground_truth": a,
+                        "task_type": "math",
+                    }
+                )
+                dapo_added += 1
+        except Exception as exc:
+            print(f"[data] Warning: DAPO-Math-17k unavailable ({exc}); using MATH L3-L5 only.")
     else:
         raise ValueError(f"Unsupported dataset '{name}'")
 

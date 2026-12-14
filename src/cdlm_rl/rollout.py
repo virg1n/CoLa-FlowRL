@@ -214,6 +214,7 @@ def _denoise_subbatch(
     generator: Optional[torch.Generator],
     return_last_hidden: bool = False,
     seed_salt: int = 0,
+    row_score_temps: Optional[torch.Tensor] = None,
 ) -> Tuple[
     torch.Tensor,
     List[float],
@@ -304,7 +305,10 @@ def _denoise_subbatch(
         alpha_t = alpha_sq_t.sqrt()
         x64 = out.x_guided.double()
         epsilon = (z - alpha_t * x64) / sigma_t.clamp(min=1e-8)
-        if score_temp != 1.0:
+        if row_score_temps is not None:
+            epsilon = epsilon / row_score_temps.to(device=z.device, dtype=torch.float64)
+            x64 = (z - sigma_t * epsilon) / alpha_t.clamp(min=1e-8)
+        elif score_temp != 1.0:
             epsilon = epsilon / float(score_temp)
             x64 = (z - sigma_t * epsilon) / alpha_t.clamp(min=1e-8)
 
@@ -359,6 +363,45 @@ def _denoise_subbatch(
     )
 
 
+def _sample_top_p_logits(
+    logits: torch.Tensor,
+    temp: float,
+    top_p: float,
+    row_seeds: Optional[Sequence[int]],
+    alive: Sequence[int],
+    block_idx: int,
+    generator: Optional[torch.Generator],
+) -> torch.Tensor:
+    """Nucleus (top-p) + temperature readout sampling with deterministic per-row seeding."""
+    cur, block, _ = logits.shape
+    device = logits.device
+    scaled = logits.float() / max(float(temp), 1e-5)
+    probs = F.softmax(scaled, dim=-1)
+
+    if 0.0 < float(top_p) < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        remove = (cum_probs - sorted_probs) > float(top_p)
+        remove[..., 0] = False  # Always retain top-1 token
+        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
+        sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        probs = torch.zeros_like(probs).scatter_(-1, sorted_idx, sorted_probs)
+
+    if row_seeds is not None:
+        tok_rows = []
+        for r_idx, orig in enumerate(alive):
+            g_tok = torch.Generator(device=device)
+            g_tok.manual_seed(
+                (int(row_seeds[orig]) * 1000003 + block_idx * 7919 + 99991) % (2 ** 63 - 1)
+            )
+            tok_rows.append(torch.multinomial(probs[r_idx], 1, generator=g_tok).squeeze(-1))
+        return torch.stack(tok_rows, dim=0)
+
+    return torch.multinomial(
+        probs.reshape(-1, probs.shape[-1]), 1, generator=generator
+    ).reshape(cur, block)
+
+
 @torch.no_grad()
 def rollout_from_cache(
     adapter: SigmaAdapter,
@@ -376,6 +419,7 @@ def rollout_from_cache(
     for_eval: bool = False,
     cache_step_records: Optional[bool] = None,
     adaptive_router: Optional[AdaptiveBlockComputePolicy] = None,
+    row_score_temps: Optional[Sequence[float]] = None,
 ) -> Tuple[List[Trajectory], int, int]:
     """Run batched block-diffusion sampling with per-row seeding and dynamic EOS compaction."""
     device = adapter.device
@@ -384,10 +428,17 @@ def rollout_from_cache(
         return [], 0, 0
     if row_seeds is not None and len(row_seeds) != b:
         raise ValueError(f"Expected {b} row_seeds, got {len(row_seeds)}")
+    if row_score_temps is not None and len(row_score_temps) != b:
+        raise ValueError(f"Expected {b} row_score_temps, got {len(row_score_temps)}")
 
     steps, sampler, guidance_scale, score_temp, last_step_sampling = _resolve_sampler_contract(
         adapter, rollout_cfg, for_eval=for_eval
     )
+    row_temps_tensor: Optional[torch.Tensor] = None
+    if (not for_eval) and (row_score_temps is not None) and (not adapter.is_phased_dmd):
+        row_temps_tensor = torch.tensor(
+            [float(t) for t in row_score_temps], device=device, dtype=torch.float64
+        ).view(b, 1, 1)
     block = int(rollout_cfg.block_length)
     max_tokens = int(max_new_tokens if max_new_tokens is not None else rollout_cfg.max_new_tokens)
     remaining_tokens = max(0, max_tokens - start_gen_offset)
@@ -495,6 +546,7 @@ def rollout_from_cache(
                 record_steps=record_steps,
                 critic=critic,
                 generator=generator,
+                row_score_temps=row_temps_tensor,
             )
         elif adaptive_router.mode == "adastep":
             feats = extract_prefix_kv_features(
@@ -555,6 +607,11 @@ def rollout_from_cache(
                     record_steps=record_steps,
                     critic=critic,
                     generator=generator,
+                    row_score_temps=(
+                        row_temps_tensor.index_select(0, idx_t)
+                        if row_temps_tensor is not None
+                        else None
+                    ),
                 )
                 for k_i, r in enumerate(sub_idx):
                     final_logits_slots[r] = sub_logits[k_i]
@@ -604,6 +661,7 @@ def rollout_from_cache(
                 critic=critic,
                 generator=generator,
                 return_last_hidden=True,
+                row_score_temps=row_temps_tensor,
             )
             assert draft_hidden is not None
             draft_tokens = final_logits.argmax(dim=-1)
@@ -677,6 +735,11 @@ def rollout_from_cache(
                     critic=critic,
                     generator=generator,
                     seed_salt=77777,
+                    row_score_temps=(
+                        row_temps_tensor.index_select(0, idx_t)
+                        if row_temps_tensor is not None
+                        else None
+                    ),
                 )
                 final_logits = final_logits.clone()
                 for k_i, r in enumerate(esc_rows):
@@ -705,21 +768,22 @@ def rollout_from_cache(
             total_nfe += nfe_per_row[r_idx]
 
         assert final_logits is not None
-        if last_step_sampling == "softmax":
-            probs = F.softmax(final_logits, dim=-1)
-            if row_seeds is not None:
-                tok_rows = []
-                for r_idx, orig in enumerate(alive):
-                    g_tok = torch.Generator(device=device)
-                    g_tok.manual_seed(
-                        (int(row_seeds[orig]) * 1000003 + block_idx * 7919 + 99991) % (2 ** 63 - 1)
-                    )
-                    tok_rows.append(torch.multinomial(probs[r_idx], 1, generator=g_tok).squeeze(-1))
-                token_ids = torch.stack(tok_rows, dim=0)
-            else:
-                token_ids = torch.multinomial(
-                    probs.reshape(-1, probs.shape[-1]), 1, generator=generator
-                ).reshape(cur, block)
+        if last_step_sampling in ("softmax", "top_p"):
+            r_temp = float(rollout_cfg.last_step_temp) if not for_eval else 1.0
+            r_top_p = (
+                float(rollout_cfg.last_step_top_p)
+                if (last_step_sampling == "top_p" and not for_eval)
+                else 1.0
+            )
+            token_ids = _sample_top_p_logits(
+                logits=final_logits,
+                temp=r_temp,
+                top_p=r_top_p,
+                row_seeds=row_seeds,
+                alive=alive,
+                block_idx=block_idx,
+                generator=generator,
+            )
         else:
             token_ids = final_logits.argmax(dim=-1)
 
@@ -771,6 +835,8 @@ def rollout_from_cache(
             cur_prompt_lengths = cur_prompt_lengths.index_select(0, idx_tensor)
             block_position_ids = block_position_ids.index_select(0, idx_tensor)
             token_ids = token_ids.index_select(0, idx_tensor)
+            if row_temps_tensor is not None:
+                row_temps_tensor = row_temps_tensor.index_select(0, idx_tensor)
             alive = [alive[r_idx] for r_idx in keep]
 
         new_valid = torch.ones(len(alive), block, dtype=torch.bool, device=device)
@@ -1005,6 +1071,8 @@ def generate_sequence_group(
     batch_valid = key_valid.repeat_interleave(g, dim=0)
     batch_plen = prompt_len.repeat_interleave(g, dim=0)
     row_seeds = [int(base_seed) + i for i in range(g)] if base_seed is not None else None
+    temps = rollout_cfg.group_score_temps
+    row_temps = [float(temps[i % len(temps)]) for i in range(g)] if temps else None
 
     trajs, tok_count, nfe = rollout_from_cache(
         adapter=adapter,
@@ -1020,6 +1088,7 @@ def generate_sequence_group(
         critic=critic,
         for_eval=False,
         adaptive_router=adaptive_router,
+        row_score_temps=row_temps,
     )
     rewards = _grade_trajectories(adapter, trajs, ground_truth, verifier_fn)
     advs, has_var = normalize_group_advantages(rewards, mode=branch_cfg.advantage_mode)
@@ -1075,6 +1144,8 @@ def generate_branched_group(
     root_valid = key_valid.repeat_interleave(g_root, dim=0)
     root_plen = prompt_len.repeat_interleave(g_root, dim=0)
     root_seeds = [int(base_seed) + i for i in range(g_root)] if base_seed is not None else None
+    temps = rollout_cfg.group_score_temps
+    root_temps = [float(temps[i % len(temps)]) for i in range(g_root)] if temps else None
 
     roots, root_tokens, root_nfe = rollout_from_cache(
         adapter=adapter,
@@ -1090,6 +1161,7 @@ def generate_branched_group(
         critic=critic,
         for_eval=False,
         adaptive_router=adaptive_router,
+        row_score_temps=root_temps,
     )
     root_rewards = _grade_trajectories(adapter, roots, ground_truth, verifier_fn)
     root_advs, root_has_var = normalize_group_advantages(
@@ -1152,6 +1224,7 @@ def generate_branched_group(
             if base_seed is not None
             else None
         )
+        br_temps = [float(temps[k % len(temps)]) for k in range(k_branch)] if temps else None
 
         branches, br_tokens, br_nfe = rollout_from_cache(
             adapter=adapter,
@@ -1167,6 +1240,7 @@ def generate_branched_group(
             critic=critic,
             for_eval=False,
             adaptive_router=adaptive_router,
+            row_score_temps=br_temps,
         )
         # Reconstruct FULL trajectories (parent prefix + branch suffix) BEFORE grading so
         # answers spanning the boundary (or code definitions in prefix) are graded accurately.
