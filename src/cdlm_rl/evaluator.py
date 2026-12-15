@@ -24,6 +24,7 @@ def _left_pad_batch(
     prompt_tensors: List[torch.Tensor],
     pad_id: int,
     device: torch.device,
+    pos_offsets: Optional[List[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     b = len(prompt_tensors)
     max_len = max(int(t.numel()) for t in prompt_tensors)
@@ -33,8 +34,14 @@ def _left_pad_batch(
         n = int(t.numel())
         input_ids[idx, max_len - n :] = t.to(device=device, dtype=torch.long)
         key_valid[idx, max_len - n :] = True
-    position_ids = (key_valid.long().cumsum(dim=1) - 1).clamp_min(0)
-    prompt_lengths = key_valid.long().sum(dim=1)
+    rel_pos = (key_valid.long().cumsum(dim=1) - 1).clamp_min(0)
+    if pos_offsets:
+        off_t = torch.tensor(pos_offsets, dtype=torch.long, device=device).view(b, 1)
+        position_ids = rel_pos + off_t
+        prompt_lengths = key_valid.long().sum(dim=1) + off_t.squeeze(1)
+    else:
+        position_ids = rel_pos
+        prompt_lengths = key_valid.long().sum(dim=1)
     return input_ids, key_valid, position_ids, prompt_lengths
 
 
@@ -128,8 +135,13 @@ def evaluate_model(
             )
             for _, item, k in batch
         ]
+        pos_offsets = (
+            [adapter.prompt_pos_offset(int(t.numel())) for t in prompt_tensors]
+            if getattr(adapter, "model_family", "sigma") == "flung"
+            else None
+        )
         input_ids, key_valid, position_ids, prompt_lengths = _left_pad_batch(
-            prompt_tensors, adapter.pad_token_id, device
+            prompt_tensors, adapter.pad_token_id, device, pos_offsets=pos_offsets
         )
         cache = adapter.new_cache()
         adapter.encode_clean(

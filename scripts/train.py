@@ -17,7 +17,7 @@ if str(ROOT / "src") not in sys.path:
 
 from cdlm_rl.config import load_config
 from cdlm_rl.dist_utils import cleanup_distributed, init_distributed, is_main
-from cdlm_rl.sigma_adapter import load_sigma_model
+from cdlm_rl.flung_adapter import load_cdlm_model
 from cdlm_rl.trainer import CDLMTrainer
 
 
@@ -62,7 +62,7 @@ def main() -> None:
                 f"Loading model from: {cfg.model.path} "
                 f"(device={cfg.model.device}, dtype={cfg.model.dtype}, world={dist_ctx.world_size})"
             )
-        adapter = load_sigma_model(cfg.model, cfg.lora)
+        adapter = load_cdlm_model(cfg.model, cfg.lora)
         trainer = CDLMTrainer(cfg=cfg, adapter=adapter, dist_ctx=dist_ctx)
         if args.resume:
             if is_main(dist_ctx):

@@ -14,6 +14,7 @@ import yaml
 @dataclass
 class ModelConfig:
     path: str = "../dlm24/models/nvidia--Nemotron-Labs-Sigma-3B-instruct"
+    family: str = "auto"  # "auto", "sigma", or "flung"
     dtype: str = "bfloat16"
     device: str = "cuda"
     enable_thinking: bool = False
@@ -58,9 +59,12 @@ class RolloutConfig:
     last_step_sampling: str = "argmax"  # "argmax", "softmax", or "top_p"
     last_step_temp: float = 1.0
     last_step_top_p: float = 1.0
+    top_p: float = 0.9  # nucleus mask on clean state estimate during denoising (FLUNG)
+    stable_stop: int = 0  # stop denoising block once argmax is unchanged for N steps (FLUNG: 4)
     eval_last_step_sampling: str = "argmax"
     eval_guidance_scale: Optional[float] = None
     eval_score_temp: Optional[float] = 0.3
+    eval_top_p: Optional[float] = 0.9
     eval_steps: Optional[int] = None
     cache_step_records: bool = True
 

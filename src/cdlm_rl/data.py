@@ -507,37 +507,46 @@ def load_datasets(cfg: DataConfig) -> Tuple[List[PromptItem], List[PromptItem]]:
 
 def format_prompt_text(
     item: PromptItem,
-    adapter: SigmaAdapter,
+    adapter: Any,
     enable_thinking: bool = False,
 ) -> str:
-    """Format a prompt for Sigma-3B-instruct or base Sigma-3B."""
+    """Format a prompt for Sigma-3B or FLUNG-8B."""
+    is_flung = getattr(adapter, "model_family", "sigma") == "flung"
+
     if item.task_type == "code":
-        if adapter.has_chat_template:
-            if item.extra.get("entry_point"):
+        if item.extra.get("entry_point"):
+            user_msg = (
+                "Complete the following Python function. "
+                "Provide the complete Python function inside ```python ... ```.\n\n"
+                f"```python\n{item.question}\n```"
+            )
+        else:
+            example_test = item.extra.get("example_test") or (
+                item.ground_truth[0]
+                if isinstance(item.ground_truth, list) and item.ground_truth
+                else ""
+            )
+            if example_test:
                 user_msg = (
-                    "Complete the following Python function. "
-                    "Provide the complete Python function inside ```python ... ```.\n\n"
-                    f"```python\n{item.question}\n```"
+                    "Write a Python function to solve the following problem. "
+                    f"Your code should pass this test:\n{example_test}\n\n"
+                    f"Problem: {item.question}\n"
+                    "Provide clean Python code inside ```python ... ```."
                 )
             else:
-                example_test = item.extra.get("example_test") or (
-                    item.ground_truth[0]
-                    if isinstance(item.ground_truth, list) and item.ground_truth
-                    else ""
+                user_msg = (
+                    "Write a Python function to solve the following problem. "
+                    "Provide clean Python code inside ```python ... ```.\n\n"
+                    f"{item.question}"
                 )
-                if example_test:
-                    user_msg = (
-                        "Write a Python function to solve the following problem. "
-                        f"Your code should pass this test:\n{example_test}\n\n"
-                        f"Problem: {item.question}\n"
-                        "Provide clean Python code inside ```python ... ```."
-                    )
-                else:
-                    user_msg = (
-                        "Write a Python function to solve the following problem. "
-                        "Provide clean Python code inside ```python ... ```.\n\n"
-                        f"{item.question}"
-                    )
+        if adapter.has_chat_template:
+            if is_flung:
+                text = adapter.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": user_msg}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                return text.replace("<think>\n\n</think>\n\n", "")
             history = [
                 {"role": "system", "content": ""},
                 {"role": "user", "content": user_msg},
@@ -559,6 +568,13 @@ def format_prompt_text(
 
     user_msg = f"{item.question}\n{MATH_SUFFIX}"
     if adapter.has_chat_template:
+        if is_flung:
+            text = adapter.tokenizer.apply_chat_template(
+                [{"role": "user", "content": user_msg}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            return text.replace("<think>\n\n</think>\n\n", "")
         history = [
             {"role": "system", "content": ""},
             {"role": "user", "content": user_msg},

@@ -125,6 +125,7 @@ class DenoiseOutput:
     cond_mean: torch.Tensor
     nfe: int
     hidden: Optional[torch.Tensor] = None
+    flow_residual: Optional[torch.Tensor] = None
 
 
 def _collect_stop_token_ids(model: nn.Module, tokenizer: Any) -> Tuple[int, ...]:
@@ -182,6 +183,7 @@ class SigmaAdapter:
         gradient_checkpointing: bool = False,
     ) -> None:
         self.model = model
+        self.model_family = "sigma"
         self.config = model.config
         self.tokenizer = tokenizer
         self.controller = controller or getattr(model, "_lora_controller", None) or LoRAController(
@@ -212,9 +214,36 @@ class SigmaAdapter:
     def new_cache(self) -> SigmaKVCache:
         return SigmaKVCache(self.config.num_hidden_layers)
 
-    def embedding_matrix(self) -> torch.Tensor:
+    def embedding_matrix(self) -> Optional[torch.Tensor]:
         with torch.no_grad():
             return self.model.replaid_embedding_matrix().float()
+
+    def prompt_pos_offset(self, prompt_len: int) -> int:
+        return 0
+
+    def clean_target_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
+        emb = self.embedding_matrix()
+        assert emb is not None
+        return emb[token_ids.to(self.device)]
+
+    def sample_noisy_state(
+        self,
+        x_0: torch.Tensor,
+        noise_param: torch.Tensor,
+        eps: torch.Tensor,
+    ) -> torch.Tensor:
+        g = noise_param.to(device=x_0.device, dtype=torch.float64)
+        while g.ndim < x_0.ndim:
+            g = g.unsqueeze(-1)
+        alpha = torch.sigmoid(-g).sqrt()
+        sigma = torch.sigmoid(g).sqrt()
+        return (alpha * x_0.double() + sigma * eps.double()).float()
+
+    def next_noise_param(self, noise_param: torch.Tensor, steps: int) -> Optional[torch.Tensor]:
+        return None
+
+    def noise_to_log_snr(self, noise_param: torch.Tensor) -> torch.Tensor:
+        return noise_param
 
     def get_gamma_grid(
         self,
@@ -341,13 +370,15 @@ class SigmaAdapter:
         cache: Optional[SigmaKVCache],
         key_valid: Optional[torch.Tensor],
         block_position_ids: torch.Tensor,
-        embedding_matrix: torch.Tensor,
+        embedding_matrix: Optional[torch.Tensor],
         x_selfcond: Optional[torch.Tensor] = None,
         guidance_scale: float = 1.0,
         active_adapter: AdapterName = "policy",
         compute_mean: bool = True,
         return_hidden: bool = False,
         check_finite: bool = False,
+        t_ref: Optional[torch.Tensor] = None,
+        return_flow: bool = False,
     ) -> DenoiseOutput:
         """Differentiable block denoiser supporting batched `gamma_t` and adapter switching."""
         cfg = self.config

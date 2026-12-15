@@ -146,10 +146,17 @@ class StreamGatedLoRALinear(nn.Module):
 
 def _set_submodule(root: nn.Module, dotted_name: str, new_module: nn.Module) -> None:
     parts = dotted_name.split(".")
-    parent = root
+    parent: Any = root
     for part in parts[:-1]:
-        parent = getattr(parent, part)
-    setattr(parent, parts[-1], new_module)
+        if part.isdigit() and isinstance(parent, (nn.Sequential, nn.ModuleList)):
+            parent = parent[int(part)]
+        else:
+            parent = getattr(parent, part)
+    leaf = parts[-1]
+    if leaf.isdigit() and isinstance(parent, (nn.Sequential, nn.ModuleList)):
+        parent[int(leaf)] = new_module
+    else:
+        setattr(parent, leaf, new_module)
 
 
 def inject_stream_gated_lora(
@@ -167,14 +174,24 @@ def inject_stream_gated_lora(
     )
 
     target_set = set(cfg.target_modules)
-    scope = model.encoder.layers if hasattr(model, "encoder") and hasattr(model.encoder, "layers") else model
+    if hasattr(model, "encoder") and hasattr(model.encoder, "layers"):
+        scope = model.encoder.layers
+    elif hasattr(model, "blocks"):
+        scope = model.blocks
+    else:
+        scope = model
 
     replaced = 0
     for name, module in list(scope.named_modules()):
-        if not name:
+        if not name or not isinstance(module, nn.Linear):
             continue
         leaf = name.split(".")[-1]
-        if leaf in target_set and isinstance(module, nn.Linear):
+        matched = (
+            leaf in target_set
+            or name in target_set
+            or any(name.endswith(f".{t}") for t in target_set)
+        )
+        if matched:
             wrapped = StreamGatedLoRALinear(
                 base_layer=module,
                 controller=controller,

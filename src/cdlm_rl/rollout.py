@@ -18,6 +18,11 @@ from .adaptive_compute import (
 )
 from .config import BranchingConfig, RolloutConfig
 from .critic import ContextualBlockCritic, compute_critic_branch_scores
+from .flung_adapter import (
+    FLUNG_EPS_MIN,
+    FLUNG_FLOW_RESIDUAL_SCALE,
+    FLUNG_SDE_GAMMA,
+)
 from .losses import build_post_eos_mask
 from .sigma_adapter import SigmaAdapter, SigmaKVCache
 
@@ -434,6 +439,27 @@ def rollout_from_cache(
     steps, sampler, guidance_scale, score_temp, last_step_sampling = _resolve_sampler_contract(
         adapter, rollout_cfg, for_eval=for_eval
     )
+    if getattr(adapter, "model_family", "sigma") == "flung":
+        return _rollout_flung_from_cache(
+            adapter=adapter,
+            prompt_ids_list=prompt_ids_list,
+            initial_cache=initial_cache,
+            initial_key_valid=initial_key_valid,
+            prompt_lengths=prompt_lengths,
+            rollout_cfg=rollout_cfg,
+            steps=steps,
+            score_temp=score_temp,
+            last_step_sampling=last_step_sampling,
+            start_gen_offset=start_gen_offset,
+            max_new_tokens=max_new_tokens,
+            active_adapter=active_adapter,
+            generator=generator,
+            row_seeds=row_seeds,
+            critic=critic,
+            for_eval=for_eval,
+            cache_step_records=cache_step_records,
+            row_score_temps=row_score_temps,
+        )
     row_temps_tensor: Optional[torch.Tensor] = None
     if (not for_eval) and (row_score_temps is not None) and (not adapter.is_phased_dmd):
         row_temps_tensor = torch.tensor(
@@ -874,6 +900,290 @@ def rollout_from_cache(
     return trajectories, total_tokens, total_nfe
 
 
+@torch.no_grad()
+def _rollout_flung_from_cache(
+    adapter: Any,
+    prompt_ids_list: List[torch.Tensor],
+    initial_cache: SigmaKVCache,
+    initial_key_valid: torch.Tensor,
+    prompt_lengths: torch.Tensor,
+    rollout_cfg: RolloutConfig,
+    steps: int,
+    score_temp: float,
+    last_step_sampling: str,
+    start_gen_offset: int = 0,
+    max_new_tokens: Optional[int] = None,
+    active_adapter: str = "old",
+    generator: Optional[torch.Generator] = None,
+    row_seeds: Optional[Sequence[int]] = None,
+    critic: Optional[ContextualBlockCritic] = None,
+    for_eval: bool = False,
+    cache_step_records: Optional[bool] = None,
+    row_score_temps: Optional[Sequence[float]] = None,
+) -> Tuple[List[Trajectory], int, int]:
+    """Batched FLUNG semi-AR flow-map sampling with SDE backtrack, early stop, and EOS compaction."""
+    device = adapter.device
+    b = len(prompt_ids_list)
+    block = int(getattr(adapter, "block_size", rollout_cfg.block_length))
+    max_tokens = int(max_new_tokens if max_new_tokens is not None else rollout_cfg.max_new_tokens)
+    remaining_tokens = max(0, max_tokens - start_gen_offset)
+    if remaining_tokens == 0 or b == 0:
+        empty = [
+            Trajectory(prompt_ids=p.cpu(), gen_ids=torch.empty(0, dtype=torch.long), blocks=[])
+            for p in prompt_ids_list
+        ]
+        return empty, 0, 0
+
+    record_steps = rollout_cfg.cache_step_records if cache_step_records is None else cache_step_records
+    eff_top_p = float(
+        rollout_cfg.eval_top_p
+        if for_eval and rollout_cfg.eval_top_p is not None
+        else rollout_cfg.top_p
+    )
+    stable_stop = int(getattr(rollout_cfg, "stable_stop", 0) or 0)
+    ed = int(adapter.config.embed_dim)
+    ts = adapter.get_gamma_grid(steps=steps, device=device)
+
+    row_temps_tensor: Optional[torch.Tensor] = None
+    if (not for_eval) and (row_score_temps is not None):
+        row_temps_tensor = torch.tensor(
+            [float(t) for t in row_score_temps], device=device, dtype=torch.float32
+        ).view(b, 1, 1)
+
+    cache = initial_cache.clone()
+    key_valid = initial_key_valid.to(device=device, dtype=torch.bool)
+    cur_prompt_lengths = prompt_lengths.to(device=device, dtype=torch.long)
+    alive = list(range(b))
+    finished = [False] * b
+
+    per_seq_blocks: List[List[BlockRecord]] = [[] for _ in range(b)]
+    per_seq_nfe = [0] * b
+    total_nfe = 0
+    total_tokens = 0
+    cur_generated = 0
+    num_blocks = math.ceil(remaining_tokens / block)
+
+    for block_offset in range(num_blocks):
+        if not alive:
+            break
+        cur = len(alive)
+        cur_block = min(block, remaining_tokens - cur_generated)
+        block_idx = (start_gen_offset // block) + block_offset
+        block_position_ids = (
+            cur_prompt_lengths[:, None]
+            + start_gen_offset
+            + cur_generated
+            + torch.arange(cur_block, device=device, dtype=torch.long)[None, :]
+        )
+        alive_seeds = [row_seeds[orig] for orig in alive] if row_seeds is not None else None
+        if alive_seeds is not None:
+            x = _row_noise(alive_seeds, block_idx, None, cur_block, ed, device).float()
+        else:
+            x = torch.randn(cur, cur_block, ed, device=device, dtype=torch.float32, generator=generator)
+
+        hint = torch.zeros_like(x)
+        prev_ids: Optional[torch.Tensor] = None
+        unchanged = [0] * cur
+        stopped_early = [False] * cur
+        mid_entropies = [0.0] * cur
+        critic_qs: List[Optional[float]] = [None] * cur
+        step_records_per_row: List[List[DenoiseStepRecord]] = [[] for _ in range(cur)]
+        nfe_per_row = [0] * cur
+        saved_logits: Optional[torch.Tensor] = None
+        mid_step = steps // 2
+
+        for i in range(steps):
+            t_val = float(ts[i].item())
+            t_next_val = float(ts[i + 1].item())
+            if t_val > FLUNG_EPS_MIN:
+                a = min(1.0, max(0.0, 1.0 - FLUNG_SDE_GAMMA * max(0.0, t_val - t_next_val)))
+                s_val = 1.0 - a * (1.0 - t_val)
+                std = math.sqrt(max(0.0, s_val * s_val - (a * t_val) ** 2))
+                if alive_seeds is not None:
+                    n_bt = _row_noise(alive_seeds, block_idx, i * 2 + 1, cur_block, ed, device).float()
+                else:
+                    n_bt = torch.randn(x.shape, device=device, dtype=torch.float32, generator=generator)
+                x = a * x + std * n_bt
+                t_cur = s_val
+            else:
+                t_cur = t_val
+
+            want_hidden = critic is not None and i == mid_step
+            out = adapter.denoise_block(
+                z=x,
+                gamma_t=torch.full((cur,), t_cur, device=device, dtype=torch.float32),
+                cache=cache,
+                key_valid=key_valid,
+                block_position_ids=block_position_ids,
+                embedding_matrix=None,
+                x_selfcond=hint,
+                active_adapter=active_adapter,
+                compute_mean=False,
+                return_hidden=want_hidden,
+                check_finite=False,
+                t_ref=torch.full((cur,), t_next_val, device=device, dtype=torch.float32),
+                return_flow=(t_next_val <= FLUNG_EPS_MIN),
+            )
+            if saved_logits is None:
+                saved_logits = out.logits.clone()
+
+            if record_steps:
+                x_cpu = x.detach().to(dtype=torch.bfloat16, device="cpu")
+                sc_cpu = hint.detach().to(dtype=torch.bfloat16, device="cpu")
+                for r_idx in range(cur):
+                    if not stopped_early[r_idx]:
+                        step_records_per_row[r_idx].append(
+                            DenoiseStepRecord(
+                                step_idx=i,
+                                gamma=t_cur,
+                                z=x_cpu[r_idx],
+                                x_selfcond=sc_cpu[r_idx],
+                            )
+                        )
+
+            ids_step = out.logits.argmax(dim=-1)
+            for r_idx in range(cur):
+                if stopped_early[r_idx]:
+                    continue
+                nfe_per_row[r_idx] += out.nfe
+                saved_logits[r_idx] = out.logits[r_idx]
+                if i == mid_step:
+                    lp = F.log_softmax(out.logits[r_idx].float(), dim=-1)
+                    mid_entropies[r_idx] = float(-(lp.exp() * lp).sum(dim=-1).mean().item())
+                    if critic is not None and out.hidden is not None:
+                        q_pred = critic(
+                            out.hidden[r_idx : r_idx + 1],
+                            torch.tensor([t_cur], device=device, dtype=torch.float32),
+                        )
+                        critic_qs[r_idx] = float(q_pred[0].item())
+                if prev_ids is not None:
+                    unchanged[r_idx] = (
+                        unchanged[r_idx] + 1 if bool(torch.equal(ids_step[r_idx], prev_ids[r_idx])) else 0
+                    )
+                if stable_stop > 0 and unchanged[r_idx] >= stable_stop:
+                    stopped_early[r_idx] = True
+
+            if all(stopped_early) or i == steps - 1:
+                break
+            prev_ids = ids_step
+
+            if row_temps_tensor is not None:
+                logits_scaled = out.logits.float() / row_temps_tensor.clamp(min=1e-5)
+                x0 = adapter.expected_clean_state(logits_scaled, temperature=1.0, top_p=eff_top_p)
+            else:
+                x0 = adapter.expected_clean_state(out.logits, temperature=score_temp, top_p=eff_top_p)
+            hint = x0.detach()
+
+            if t_next_val > FLUNG_EPS_MIN:
+                if alive_seeds is not None:
+                    n_arr = _row_noise(alive_seeds, block_idx, i * 2 + 2, cur_block, ed, device).float()
+                else:
+                    n_arr = torch.randn(x.shape, device=device, dtype=torch.float32, generator=generator)
+                x = (1.0 - t_next_val) * x0 + t_next_val * n_arr
+            else:
+                r_flow = (
+                    out.flow_residual.float()
+                    if out.flow_residual is not None
+                    else torch.zeros_like(x)
+                )
+                x = x + ((x - x0) / max(t_cur, FLUNG_EPS_MIN) + FLUNG_FLOW_RESIDUAL_SCALE * r_flow) * (
+                    t_next_val - t_cur
+                )
+
+        assert saved_logits is not None
+        for r_idx, orig in enumerate(alive):
+            per_seq_nfe[orig] += nfe_per_row[r_idx]
+            total_nfe += nfe_per_row[r_idx]
+
+        if last_step_sampling in ("softmax", "top_p") and not for_eval:
+            token_ids = _sample_top_p_logits(
+                logits=saved_logits,
+                temp=float(rollout_cfg.last_step_temp),
+                top_p=(float(rollout_cfg.last_step_top_p) if last_step_sampling == "top_p" else 1.0),
+                row_seeds=row_seeds,
+                alive=alive,
+                block_idx=block_idx,
+                generator=generator,
+            )
+        else:
+            token_ids = saved_logits.argmax(dim=-1)
+
+        valid_masks = build_post_eos_mask(token_ids, adapter.stop_token_ids)
+        token_ids_cpu = token_ids.detach().cpu()
+        valid_masks_cpu = valid_masks.detach().cpu()
+
+        for r_idx, orig in enumerate(alive):
+            per_seq_blocks[orig].append(
+                BlockRecord(
+                    block_idx=block_idx,
+                    token_ids=token_ids_cpu[r_idx],
+                    valid_mask=valid_masks_cpu[r_idx],
+                    mid_entropy=mid_entropies[r_idx],
+                    critic_q=critic_qs[r_idx],
+                    step_records=step_records_per_row[r_idx],
+                )
+            )
+            valid_count = int(valid_masks_cpu[r_idx].sum().item())
+            total_tokens += valid_count
+            if valid_count < cur_block or any(
+                int(t) in adapter.stop_token_ids for t in token_ids_cpu[r_idx].tolist()
+            ):
+                finished[orig] = True
+
+        cur_generated += cur_block
+        if block_offset + 1 >= num_blocks:
+            break
+
+        keep = [r_idx for r_idx, orig in enumerate(alive) if not finished[orig]]
+        if not keep:
+            break
+
+        if len(keep) < cur:
+            idx_tensor = torch.tensor(keep, device=device, dtype=torch.long)
+            cache = cache.select_batch(idx_tensor)
+            key_valid = key_valid.index_select(0, idx_tensor)
+            cur_prompt_lengths = cur_prompt_lengths.index_select(0, idx_tensor)
+            block_position_ids = block_position_ids.index_select(0, idx_tensor)
+            token_ids = token_ids.index_select(0, idx_tensor)
+            if row_temps_tensor is not None:
+                row_temps_tensor = row_temps_tensor.index_select(0, idx_tensor)
+            alive = [alive[r_idx] for r_idx in keep]
+
+        new_valid = torch.ones(len(alive), cur_block, dtype=torch.bool, device=device)
+        key_valid = torch.cat([key_valid, new_valid], dim=1)
+        context_len = cache.seq_length()
+        adapter.encode_clean(
+            token_ids=token_ids,
+            start=context_len,
+            position_ids=block_position_ids,
+            key_valid=key_valid,
+            cache=cache,
+            require_grad=False,
+            active_adapter=active_adapter,
+        )
+
+    trajectories: List[Trajectory] = []
+    for idx in range(b):
+        if per_seq_blocks[idx]:
+            raw_gen = torch.cat([blk.token_ids for blk in per_seq_blocks[idx]], dim=0)
+            trimmed_gen, stopped = _trim_after_first_stop(raw_gen, adapter.stop_token_ids)
+            if trimmed_gen.numel() > remaining_tokens:
+                trimmed_gen = trimmed_gen[:remaining_tokens]
+        else:
+            trimmed_gen = torch.empty(0, dtype=torch.long)
+            stopped = False
+        trajectories.append(
+            Trajectory(
+                prompt_ids=prompt_ids_list[idx].cpu(),
+                gen_ids=trimmed_gen,
+                blocks=per_seq_blocks[idx],
+                total_nfe=per_seq_nfe[idx],
+                stopped_by_eos=stopped,
+            )
+        )
+    return trajectories, total_tokens, total_nfe
+
+
 def _grade_trajectories(
     adapter: SigmaAdapter,
     trajectories: List[Trajectory],
@@ -894,16 +1204,19 @@ def _grade_trajectories(
 
 
 def _encode_single_prefix(
-    adapter: SigmaAdapter,
+    adapter: Any,
     prefix_ids: torch.Tensor,
     active_adapter: str = "old",
+    orig_prompt_len: Optional[int] = None,
 ) -> Tuple[SigmaKVCache, torch.Tensor, torch.Tensor]:
     """Encode a 1D prefix tensor into a clean KV cache of batch size 1."""
     device = adapter.device
     ids = prefix_ids.to(device=device, dtype=torch.long).unsqueeze(0)
     length = ids.shape[1]
+    p_len_for_offset = int(orig_prompt_len) if orig_prompt_len is not None else length
+    pos_off = adapter.prompt_pos_offset(p_len_for_offset) if hasattr(adapter, "prompt_pos_offset") else 0
     key_valid = torch.ones(1, length, dtype=torch.bool, device=device)
-    position_ids = torch.arange(length, device=device, dtype=torch.long).unsqueeze(0)
+    position_ids = (pos_off + torch.arange(length, device=device, dtype=torch.long)).unsqueeze(0)
     cache = adapter.new_cache()
     adapter.encode_clean(
         token_ids=ids,
@@ -914,7 +1227,7 @@ def _encode_single_prefix(
         require_grad=False,
         active_adapter=active_adapter,  # type: ignore[arg-type]
     )
-    return cache, key_valid, torch.tensor([length], dtype=torch.long, device=device)
+    return cache, key_valid, torch.tensor([pos_off + length], dtype=torch.long, device=device)
 
 
 def _select_branch_points(
@@ -1214,7 +1527,9 @@ def generate_branched_group(
             prefix_gen = torch.empty(0, dtype=torch.long)
             full_prefix = prompt_ids.cpu()
 
-        p_cache, p_valid, _ = _encode_single_prefix(adapter, full_prefix)
+        p_cache, p_valid, _ = _encode_single_prefix(
+            adapter, full_prefix, orig_prompt_len=int(prompt_ids.numel())
+        )
         b_cache = p_cache.repeat_interleave(k_branch)
         b_valid = p_valid.repeat_interleave(k_branch, dim=0)
         # Keep prompt_lengths as original prompt length; start_gen_offset carries prefix_gen length.

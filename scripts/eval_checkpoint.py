@@ -18,8 +18,8 @@ from cdlm_rl.config import load_config
 from cdlm_rl.data import load_datasets
 from cdlm_rl.dist_utils import cleanup_distributed, init_distributed, is_main
 from cdlm_rl.evaluator import evaluate_model
+from cdlm_rl.flung_adapter import load_cdlm_model
 from cdlm_rl.lora import load_lora_checkpoint
-from cdlm_rl.sigma_adapter import load_sigma_model
 
 
 def main() -> None:
@@ -45,7 +45,7 @@ def main() -> None:
         if dist_ctx.enabled and torch.cuda.is_available() and str(cfg.model.device).startswith("cuda"):
             cfg.model.device = f"cuda:{dist_ctx.local_rank}"
 
-        adapter = load_sigma_model(cfg.model, cfg.lora)
+        adapter = load_cdlm_model(cfg.model, cfg.lora)
 
         router = (
             build_adaptive_router(adapter.config, cfg.adaptive_compute, adapter.device)
