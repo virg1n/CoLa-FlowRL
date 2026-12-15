@@ -24,8 +24,10 @@ from cdlm_rl.sigma_adapter import SigmaAdapter, load_sigma_model
 
 def _compute_readout_logits(model: torch.nn.Module, hidden: torch.Tensor) -> Tuple[torch.Tensor, str]:
     if hasattr(model, "ar_head") and model.ar_head is not None:
-        return model.ar_head(hidden).float(), "ar_head"
-    return model.diffusion_head(hidden).float(), "diffusion_head(clean_stream)"
+        head = model.ar_head
+        return head(hidden.to(dtype=head.weight.dtype)).float(), "ar_head"
+    head = model.diffusion_head
+    return head(hidden.to(dtype=head.weight.dtype)).float(), "diffusion_head(clean_stream)"
 
 
 @torch.no_grad()
@@ -115,8 +117,9 @@ def evaluate_ar_preservation(
                 cache=cache,
                 require_grad=False,
                 active_adapter=active,
-            ).float()
+            )
             logits_pol, _ = _compute_readout_logits(adapter.model, h_pol)
+            h_pol = h_pol.float()
             kv_pol = torch.cat(
                 [t.float() for k, v in zip(cache.keys, cache.values) for t in (k, v) if t is not None],
                 dim=0,

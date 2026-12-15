@@ -228,7 +228,7 @@ class FlungAdapter:
                 chunk_pos = position_ids[:, c_start:c_end]
                 chunk_len = c_end - c_start
 
-                clean = self.model.clean_state_from_ids(chunk_ids)
+                clean = self.model.clean_state_from_ids(chunk_ids).to(dtype=self.enc_dtype)
                 sigma = torch.zeros(b, chunk_len, device=dev, dtype=torch.float32)
                 hint = clean if self.model.self_conditioning else None
                 x_t = self.model._embed_inputs(clean, hint)
@@ -296,7 +296,11 @@ class FlungAdapter:
             attn_mask = torch.cat([kv_m, active], dim=-1)[:, None, None, :]
 
         with self.controller.use(active_adapter, stream_mode="noisy"), self._autocast():
-            sc_in = x_selfcond if self.model.self_conditioning else None
+            sc_in = (
+                x_selfcond.to(dtype=self.enc_dtype)
+                if (self.model.self_conditioning and x_selfcond is not None)
+                else None
+            )
             x_in = self.model._embed_inputs(z.to(dtype=self.enc_dtype), sc_in)
             h = self.model.input_head(x_in)
             c = self.model._time_cond(t_tok, t_ref_tok)

@@ -315,3 +315,115 @@ def test_flung_format_prompt_and_launch_script_lf() -> None:
     assert b"eval_ar_preservation.py" in raw
     assert b"black-forest-labs/flung-8b" in raw
     assert callable(load_cdlm_model)
+
+
+def test_ar_preservation_bfloat16_no_dtype_mismatch(tmp_path: Path) -> None:
+    torch.manual_seed(13)
+    cfg = TinySigmaConfig()
+    model = TinySigmaModel(cfg).to(dtype=torch.bfloat16)
+    tok = TinyTokenizer()
+    ctrl = inject_stream_gated_lora(model, LoRAConfig(r=4, alpha=8.0, stream_gated=True))
+    adapter = SigmaAdapter(model, tok, controller=ctrl)
+
+    with torch.no_grad():
+        for _, mod in iter_lora_modules(adapter.model):
+            mod.lora_B.fill_(0.15)
+    ckpt_path = tmp_path / "trained_bf16.pt"
+    save_lora_checkpoint(ckpt_path, adapter.model, metadata={"step": 10})
+    with torch.no_grad():
+        for _, mod in iter_lora_modules(adapter.model):
+            mod.lora_B.zero_()
+
+    items = [PromptItem(prompt_id="p0", question="Find 2+3.", ground_truth="5")]
+    report = evaluate_ar_preservation(
+        adapter=adapter,
+        items=items,
+        checkpoints=[
+            ("base_frozen", None, True),
+            ("stream_gated_rl", ckpt_path, True),
+            ("full_lora_rl", ckpt_path, False),
+        ],
+    )
+    by_label = {r["label"]: r for r in report["results"]}
+    assert by_label["stream_gated_rl"]["kv_cache_max_abs_diff"] == 0.0
+    assert by_label["stream_gated_rl"]["ar_kl_base_to_pol"] == 0.0
+    assert by_label["full_lora_rl"]["kv_cache_max_abs_diff"] > 0.0
+    assert by_label["full_lora_rl"]["ar_kl_base_to_pol"] > 0.0
+
+
+def test_flung_bfloat16_encode_denoise_backward_and_rollout() -> None:
+    torch.manual_seed(19)
+    cfg = TinyFlungConfig()
+    model = TinyFlungModel(cfg).to(dtype=torch.bfloat16)
+    tok = TinyTokenizer()
+    ctrl = inject_stream_gated_lora(
+        model,
+        LoRAConfig(
+            r=4,
+            alpha=8.0,
+            target_modules=["qkv", "proj", "mlp.0", "mlp.2"],
+            stream_gated=True,
+        ),
+    )
+    adapter = FlungAdapter(model=model, tokenizer=tok, controller=ctrl, gradient_checkpointing=True)
+
+    p_ids = torch.tensor([[5, 6, 7, 8, 9]], dtype=torch.long)
+    pos_off = adapter.prompt_pos_offset(int(p_ids.shape[1]))
+    pos = (pos_off + torch.arange(p_ids.shape[1])).unsqueeze(0)
+    kv = torch.ones_like(p_ids, dtype=torch.bool)
+
+    cache = adapter.new_cache()
+    h_clean = adapter.encode_clean(p_ids, 0, pos, kv, cache, active_adapter="policy")
+    assert h_clean.dtype == torch.bfloat16
+
+    # Denoise block with float32 noisy state & float32 self-conditioning + gradient checkpointing backward
+    b_pos = (pos_off + p_ids.shape[1] + torch.arange(cfg.block_size)).unsqueeze(0)
+    z = torch.randn(1, cfg.block_size, cfg.embed_rep_dim, dtype=torch.float32)
+    sc = torch.randn(1, cfg.block_size, cfg.embed_rep_dim, dtype=torch.float32)
+    gamma_t = torch.tensor([0.5], dtype=torch.float32)
+    out = adapter.denoise_block(
+        z=z,
+        gamma_t=gamma_t,
+        cache=cache,
+        key_valid=kv,
+        block_position_ids=b_pos,
+        x_selfcond=sc,
+        active_adapter="policy",
+        compute_mean=True,
+        return_flow=True,
+    )
+    assert out.logits.dtype == torch.float32
+    assert out.cond_mean.dtype == torch.float32
+    loss = out.cond_mean.pow(2).mean()
+    loss.backward()
+    has_grad = any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters() if p.requires_grad)
+    assert has_grad
+
+    # Also test rollout in bfloat16
+    from cdlm_rl.config import BranchingConfig
+
+    rcfg = RolloutConfig(
+        max_new_tokens=16,
+        block_length=8,
+        steps=4,
+        score_temp=0.3,
+        last_step_sampling="top_p",
+        last_step_temp=0.7,
+        last_step_top_p=0.9,
+        top_p=0.9,
+        stable_stop=2,
+        eval_steps=4,
+        eval_top_p=0.9,
+        cache_step_records=False,
+    )
+    bcfg = BranchingConfig(enabled=False, group_size=2, skip_zero_variance=False)
+    _, trajs, _ = generate_sequence_group(
+        adapter=adapter,
+        prompt_ids=p_ids[0],
+        ground_truth="4",
+        verifier_fn=lambda text, gt: (1.0 if "4" in text else 0.0, None, "4" in text, True),
+        rollout_cfg=rcfg,
+        branch_cfg=bcfg,
+        base_seed=7,
+    )
+    assert len(trajs) == 2
