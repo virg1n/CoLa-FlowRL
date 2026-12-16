@@ -229,9 +229,11 @@ def test_v9_flung_configs_end_to_end_mock(tmp_path: Path) -> None:
     ]
     eval_items = train_items[:2]
     for cfg_name in (
+        "v9_flung_ce_grpo.yaml",
+        "v9_flung_ce_dpo_adakl.yaml",
+        "v9_flung_bfl_ce_proxy.yaml",
         "v9_flung_awr_adakl.yaml",
         "v9_flung_dual_dpo_adakl.yaml",
-        "v9_flung_bfl_ce_proxy.yaml",
     ):
         cfg = load_config(ROOT / "configs" / cfg_name)
         cfg.rollout.max_new_tokens = 16
@@ -427,3 +429,94 @@ def test_flung_bfloat16_encode_denoise_backward_and_rollout() -> None:
         base_seed=7,
     )
     assert len(trajs) == 2
+
+
+def test_flung_batched_left_padded_encode_clean_exact_parity() -> None:
+    """Left-padded b>1 FLUNG prefill must match b=1 prefill exactly on valid KV positions and logits."""
+    from cdlm_rl.evaluator import _left_pad_batch
+
+    adapter = _build_flung_adapter(stream_gated=True, grad_ckpt=False)
+    adapter.model.eval()
+    prompts = [
+        torch.tensor([5, 6, 7], dtype=torch.long),
+        torch.tensor([8, 9, 10, 11, 12, 13, 14], dtype=torch.long),
+        torch.tensor([15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25], dtype=torch.long),
+    ]
+    offsets = [adapter.prompt_pos_offset(int(p.numel())) for p in prompts]
+    input_ids, key_valid, pos_ids, prompt_lens = _left_pad_batch(
+        prompts, adapter.pad_token_id, adapter.device, pos_offsets=offsets
+    )
+    batch_cache = adapter.new_cache()
+    adapter.encode_clean(input_ids, 0, pos_ids, key_valid, batch_cache, active_adapter="policy")
+
+    torch.manual_seed(99)
+    z = torch.randn(1, adapter.block_size, adapter.config.embed_dim)
+    gamma_t = torch.tensor([0.5])
+    t_ref = torch.tensor([0.3])
+
+    for r, p in enumerate(prompts):
+        single_cache = adapter.new_cache()
+        off = offsets[r]
+        s_pos = (off + torch.arange(p.numel())).unsqueeze(0)
+        s_kv = torch.ones((1, p.numel()), dtype=torch.bool)
+        adapter.encode_clean(p.unsqueeze(0), 0, s_pos, s_kv, single_cache, active_adapter="policy")
+
+        valid_cols = torch.nonzero(key_valid[r], as_tuple=False).squeeze(-1)
+        for layer_idx in range(adapter.config.num_hidden_layers):
+            assert torch.allclose(
+                batch_cache.keys[layer_idx][r, :, valid_cols, :],
+                single_cache.keys[layer_idx][0],
+                atol=1e-5,
+            )
+            assert torch.allclose(
+                batch_cache.values[layer_idx][r, :, valid_cols, :],
+                single_cache.values[layer_idx][0],
+                atol=1e-5,
+            )
+
+        b_pos = (int(prompt_lens[r].item()) + torch.arange(adapter.block_size)).unsqueeze(0)
+        out_single = adapter.denoise_block(
+            z=z, gamma_t=gamma_t, cache=single_cache, key_valid=s_kv,
+            block_position_ids=b_pos, active_adapter="policy", compute_mean=False, t_ref=t_ref,
+        )
+        out_batch = adapter.denoise_block(
+            z=z, gamma_t=gamma_t, cache=batch_cache.select_batch([r]),
+            key_valid=key_valid[r : r + 1], block_position_ids=b_pos,
+            active_adapter="policy", compute_mean=False, t_ref=t_ref,
+        )
+        assert torch.allclose(out_single.logits, out_batch.logits, atol=1e-5)
+
+
+def test_ce_grpo_loss_signed_gradient_and_clipping() -> None:
+    from cdlm_rl.losses import compute_ce_grpo_loss
+
+    torch.manual_seed(3)
+    logits_old = torch.randn(2, 4, 16)
+    targets = torch.randint(0, 16, (2, 4))
+    mask = torch.ones(2, 4)
+
+    # On-policy (logits_theta == logits_old): positive adv -> push target logit UP, negative -> DOWN.
+    logits_pol = logits_old.clone().requires_grad_(True)
+    adv = torch.tensor([1.0, -1.0])
+    loss, mean_lr = compute_ce_grpo_loss(
+        logits_pol, logits_old, targets, adv, clip_eps=0.2, clip_eps_high=0.28, token_mask=mask
+    )
+    assert mean_lr.item() < 1e-6
+    loss.backward()
+    assert logits_pol.grad is not None
+    # For row 0 (adv=+1), minimizing loss decreases target CE -> negative grad on target logit.
+    tgt_grad_pos = logits_pol.grad[0].gather(-1, targets[0].unsqueeze(-1)).mean().item()
+    tgt_grad_neg = logits_pol.grad[1].gather(-1, targets[1].unsqueeze(-1)).mean().item()
+    assert tgt_grad_pos < 0.0
+    assert tgt_grad_neg > 0.0
+
+    # Clipped region: if ratio >> 1 + clip_eps_high for adv > 0, gradient must be zero.
+    logits_far = logits_old.clone()
+    logits_far[0].scatter_(-1, targets[0].unsqueeze(-1), 20.0)
+    logits_far = logits_far.detach().requires_grad_(True)
+    loss_clip, _ = compute_ce_grpo_loss(
+        logits_far[0:1], logits_old[0:1], targets[0:1], torch.tensor([1.0]),
+        clip_eps=0.2, clip_eps_high=0.28, token_mask=mask[0:1],
+    )
+    loss_clip.backward()
+    assert logits_far.grad is not None and logits_far.grad[0].abs().max().item() < 1e-6

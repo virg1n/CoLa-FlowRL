@@ -43,6 +43,8 @@ from .lora import (
 from .losses import (
     compute_awr_loss,
     compute_categorical_kl,
+    compute_ce_awr_loss,
+    compute_ce_grpo_loss,
     compute_diffusion_dpo_rft_loss,
     compute_diffusion_nft_loss,
     compute_dual_space_per_row,
@@ -124,8 +126,8 @@ def _sample_block_timesteps(
     embedding_matrix: torch.Tensor,
     gamma_grid: torch.Tensor,
     rng: random.Random,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Select M timesteps (z_m [M, L, D], gamma_m [M], selfcond_m [M, L, D]) for training."""
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Select M timesteps (z_m [M, L, D], gamma_m [M], selfcond_m [M, L, D], t_ref_m [M]|None)."""
     device = adapter.device
     block_len = int(sample.block_token_ids.numel())
     ed = int(adapter.config.embed_dim)
@@ -156,11 +158,18 @@ def _sample_block_timesteps(
     n_fwd = m_total - len(traj_recs)
     z_list: List[torch.Tensor] = []
     g_list: List[float] = []
+    t_ref_list: List[float] = []
     sc_list: List[torch.Tensor] = []
+    is_flung = getattr(adapter, "model_family", "sigma") == "flung"
 
     for rec in traj_recs:
         z_list.append(rec.z.to(device=device, dtype=torch.float32))
         g_list.append(float(rec.gamma))
+        if is_flung:
+            steps_c = int(adapter.native_nfe or cfg.rollout.steps)
+            t_ref_list.append(
+                float(adapter.next_noise_param(torch.tensor(float(rec.gamma)), steps_c).item())
+            )
         if rec.x_selfcond is not None:
             sc_list.append(rec.x_selfcond.to(device=device, dtype=torch.float32))
         else:
@@ -168,7 +177,6 @@ def _sample_block_timesteps(
 
     if n_fwd > 0:
         x_0 = adapter.clean_target_embeddings(sample.block_token_ids)
-        is_flung = getattr(adapter, "model_family", "sigma") == "flung"
         if is_flung:
             n_grid = max(1, int(gamma_grid.numel()) - 1)
             split = max(1, n_grid // 4)
@@ -179,12 +187,15 @@ def _sample_block_timesteps(
                     idx = rng.randrange(0, split)
                 else:
                     idx = rng.randrange(0, n_grid)
-                g_val = float(gamma_grid[idx].item())
-                g_t = torch.tensor(g_val, device=device, dtype=torch.float64)
+                t_raw = float(gamma_grid[idx].item())
+                t_next = float(gamma_grid[min(idx + 1, n_grid)].item())
+                s_val, t_ref_val = adapter.sde_backtrack_pair(t_raw, t_next)
+                s_t = torch.tensor(s_val, device=device, dtype=torch.float64)
                 eps = torch.randn(block_len, ed, device=device, dtype=torch.float64)
-                z_t = adapter.sample_noisy_state(x_0, g_t, eps)
+                z_t = adapter.sample_noisy_state(x_0, s_t, eps)
                 z_list.append(z_t)
-                g_list.append(g_val)
+                g_list.append(s_val)
+                t_ref_list.append(t_ref_val)
                 sc_list.append(torch.zeros(block_len, ed, device=device, dtype=torch.float32))
         else:
             g_min = float(gamma_grid.min().item())
@@ -204,10 +215,16 @@ def _sample_block_timesteps(
                 # Zero self-conditioning works identically to None because replaid_selfcond_linear has bias=False.
                 sc_list.append(torch.zeros(block_len, ed, device=device, dtype=torch.float32))
 
+    t_ref_tensor = (
+        torch.tensor(t_ref_list, device=device, dtype=torch.float64)
+        if is_flung and len(t_ref_list) == len(g_list)
+        else None
+    )
     return (
         torch.stack(z_list, dim=0),
         torch.tensor(g_list, device=device, dtype=torch.float64),
         torch.stack(sc_list, dim=0),
+        t_ref_tensor,
     )
 
 
@@ -232,7 +249,7 @@ def _compute_block_loss(
     prompt_len = int(sample.prompt_ids.numel())
     prefix_gen_len = int(sample.prefix_gen_ids.numel())
 
-    z_m, gamma_m, sc_m = _sample_block_timesteps(
+    z_m, gamma_m, sc_m, t_ref_m = _sample_block_timesteps(
         sample=sample,
         adapter=adapter,
         cfg=cfg,
@@ -241,6 +258,7 @@ def _compute_block_loss(
         rng=rng,
     )
     m = z_m.shape[0]
+    is_flung = getattr(adapter, "model_family", "sigma") == "flung"
 
     cache_m = prefix_cache.repeat_interleave(m)
     key_valid_m = prefix_key_valid.repeat_interleave(m, dim=0)
@@ -251,9 +269,46 @@ def _compute_block_loss(
         + prefix_gen_len
         + torch.arange(block_len, device=device, dtype=torch.long)
     ).unsqueeze(0).expand(m, block_len)
-    steps_contract = int(adapter.native_nfe or cfg.rollout.steps)
-    t_ref_m = adapter.next_noise_param(gamma_m, steps_contract)
+    if t_ref_m is None:
+        steps_contract = int(adapter.native_nfe or cfg.rollout.steps)
+        t_ref_m = adapter.next_noise_param(gamma_m, steps_contract)
 
+    # 1-step no-grad self-conditioning for FLUNG to match inference distribution (sample_block).
+    sc_prob = float(getattr(cfg.loss, "flung_self_cond_prob", 0.5))
+    if is_flung and getattr(adapter.model, "self_conditioning", False) and sc_prob > 0.0:
+        sc_rows = [
+            r for r in range(m)
+            if float(gamma_m[r].item()) < 0.999 and rng.random() < sc_prob
+        ]
+        if sc_rows:
+            with torch.no_grad():
+                idx_t = torch.tensor(sc_rows, device=device, dtype=torch.long)
+                sc_out = adapter.denoise_block(
+                    z=z_m.index_select(0, idx_t),
+                    gamma_t=gamma_m.index_select(0, idx_t),
+                    cache=prefix_cache.repeat_interleave(len(sc_rows)),
+                    key_valid=prefix_key_valid.repeat_interleave(len(sc_rows), dim=0),
+                    block_position_ids=pos_ids_m.index_select(0, idx_t),
+                    embedding_matrix=embedding_matrix,
+                    x_selfcond=sc_m.index_select(0, idx_t),
+                    guidance_scale=cfg.loss.train_guidance_scale,
+                    active_adapter="old",
+                    compute_mean=False,
+                    return_hidden=False,
+                    t_ref=t_ref_m.index_select(0, idx_t),
+                )
+                sc_temp = float(cfg.rollout.eval_score_temp or cfg.rollout.score_temp)
+                sc_top_p = float(cfg.rollout.top_p)
+                sc_est = adapter.expected_clean_state(
+                    sc_out.logits, temperature=sc_temp, top_p=sc_top_p
+                ).detach()
+                sc_m = sc_m.clone()
+                sc_m[idx_t] = sc_est.to(dtype=sc_m.dtype)
+
+    need_mean = (
+        cfg.loss.objective in ("diffusion_nft", "awr", "rft")
+        or cfg.loss.l2_ref_coef > 0.0
+    )
     want_hidden = critic is not None
     policy_out = adapter.denoise_block(
         z=z_m,
@@ -265,7 +320,7 @@ def _compute_block_loss(
         x_selfcond=sc_m,
         guidance_scale=cfg.loss.train_guidance_scale,
         active_adapter="policy",
-        compute_mean=True,
+        compute_mean=need_mean,
         return_hidden=want_hidden,
         t_ref=t_ref_m,
     )
@@ -273,6 +328,7 @@ def _compute_block_loss(
     with torch.no_grad():
         if reuse_policy_as_old:
             old_cond_mean = policy_out.cond_mean.detach()
+            old_logits = policy_out.logits.detach()
         else:
             old_out = adapter.denoise_block(
                 z=z_m,
@@ -284,11 +340,12 @@ def _compute_block_loss(
                 x_selfcond=sc_m,
                 guidance_scale=cfg.loss.train_guidance_scale,
                 active_adapter="old",
-                compute_mean=True,
+                compute_mean=need_mean,
                 return_hidden=False,
                 t_ref=t_ref_m,
             )
             old_cond_mean = old_out.cond_mean
+            old_logits = old_out.logits
         eff_cat_kl = (
             cfg.loss.cat_kl_coef
             if cat_kl_coef_override is None
@@ -308,14 +365,14 @@ def _compute_block_loss(
                 x_selfcond=sc_m,
                 guidance_scale=cfg.loss.train_guidance_scale,
                 active_adapter=None,
-                compute_mean=True,
+                compute_mean=(cfg.loss.l2_ref_coef > 0.0),
                 return_hidden=False,
                 t_ref=t_ref_m,
             )
         else:
             ref_out = None
 
-    x_0 = adapter.clean_target_embeddings(sample.block_token_ids).unsqueeze(0).expand(m, -1, -1)
+    tgt_m = sample.block_token_ids.to(device).unsqueeze(0).expand(m, -1)
     mask_m = sample.valid_mask.to(device=device, dtype=torch.float32).unsqueeze(0).expand(m, -1)
     adv_m = torch.full((m,), float(sample.advantage), device=device, dtype=torch.float32)
     log_snr_m = adapter.noise_to_log_snr(gamma_m)
@@ -323,6 +380,7 @@ def _compute_block_loss(
 
     delta_norm_val = 0.0
     if cfg.loss.objective == "diffusion_nft":
+        x_0 = adapter.clean_target_embeddings(sample.block_token_ids).unsqueeze(0).expand(m, -1, -1)
         loss_rl, delta_norm = compute_diffusion_nft_loss(
             x_theta=policy_out.cond_mean,
             x_old=old_cond_mean,
@@ -334,6 +392,7 @@ def _compute_block_loss(
         )
         delta_norm_val = float(delta_norm.item())
     elif cfg.loss.objective == "awr":
+        x_0 = adapter.clean_target_embeddings(sample.block_token_ids).unsqueeze(0).expand(m, -1, -1)
         loss_rl = compute_awr_loss(
             x_theta=policy_out.cond_mean,
             x_0=x_0,
@@ -349,6 +408,7 @@ def _compute_block_loss(
                 (policy_out.cond_mean - old_cond_mean).pow(2).sum(dim=-1).sqrt().mean().item()
             )
     elif cfg.loss.objective == "rft":
+        x_0 = adapter.clean_target_embeddings(sample.block_token_ids).unsqueeze(0).expand(m, -1, -1)
         rew_m = torch.full((m,), float(sample.reward), device=device, dtype=torch.float32)
         loss_rl = compute_rft_loss(
             x_theta=policy_out.cond_mean,
@@ -361,6 +421,29 @@ def _compute_block_loss(
             delta_norm_val = float(
                 (policy_out.cond_mean - old_cond_mean).pow(2).sum(dim=-1).sqrt().mean().item()
             )
+    elif cfg.loss.objective == "ce_grpo":
+        loss_rl, mean_logr = compute_ce_grpo_loss(
+            logits_theta=policy_out.logits,
+            logits_old=old_logits,
+            target_ids=tgt_m,
+            advantage=adv_m,
+            clip_eps=cfg.loss.clip_eps,
+            clip_eps_high=cfg.loss.clip_eps_high,
+            token_mask=mask_m,
+            time_weight=t_weight,
+        )
+        delta_norm_val = float(mean_logr.item())
+    elif cfg.loss.objective == "ce_awr":
+        loss_rl = compute_ce_awr_loss(
+            logits=policy_out.logits,
+            target_ids=tgt_m,
+            advantage=adv_m,
+            tau=cfg.loss.awr_tau,
+            clip_min=cfg.loss.awr_clip_min,
+            clip_max=cfg.loss.awr_clip_max,
+            token_mask=mask_m,
+            time_weight=t_weight,
+        )
     else:
         raise ValueError(f"Unknown loss.objective '{cfg.loss.objective}'")
 
@@ -487,9 +570,21 @@ def _compute_dpo_pair_loss(
         else:
             idx = rng.randrange(0, split)
         t_indices.append(idx)
-    gamma_m = gamma_grid[t_indices]
-    steps_contract = int(adapter.native_nfe or cfg.rollout.steps)
-    t_ref_m = adapter.next_noise_param(gamma_m, steps_contract)
+    if is_flung:
+        s_vals: List[float] = []
+        t_ref_vals: List[float] = []
+        for idx in t_indices:
+            t_raw = float(gamma_grid[idx].item())
+            t_next = float(gamma_grid[min(idx + 1, n_grid)].item())
+            sv, trv = adapter.sde_backtrack_pair(t_raw, t_next)
+            s_vals.append(sv)
+            t_ref_vals.append(trv)
+        gamma_m = torch.tensor(s_vals, device=device, dtype=torch.float64)
+        t_ref_m = torch.tensor(t_ref_vals, device=device, dtype=torch.float64)
+    else:
+        gamma_m = gamma_grid[t_indices]
+        steps_contract = int(adapter.native_nfe or cfg.rollout.steps)
+        t_ref_m = adapter.next_noise_param(gamma_m, steps_contract)
 
     off_pos = adapter.prompt_pos_offset(int(s_pos.prompt_ids.numel()))
     off_neg = adapter.prompt_pos_offset(int(s_neg.prompt_ids.numel()))
@@ -508,14 +603,62 @@ def _compute_dpo_pair_loss(
     eps_m = torch.randn(m, block_len, ed, device=device, dtype=torch.float64)
     z_pos_m = adapter.sample_noisy_state(x0_pos, gamma_m, eps_m)
     z_neg_m = adapter.sample_noisy_state(x0_neg, gamma_m, eps_m)
-    # Zero self-conditioning avoids EOS poisoning from frozen distill-nfe8 estimates (EBG Table 3).
-    sc_m = torch.zeros(m, block_len, ed, device=device, dtype=torch.float32)
+    # Zero self-conditioning avoids EOS poisoning on Sigma distill-nfe8; for FLUNG use 1-step self-cond with prob p.
+    sc_pos_m = torch.zeros(m, block_len, ed, device=device, dtype=torch.float32)
+    sc_neg_m = torch.zeros(m, block_len, ed, device=device, dtype=torch.float32)
 
     c_pos_m = cache_pos.repeat_interleave(m)
     v_pos_m = valid_pos.repeat_interleave(m, dim=0)
     c_neg_m = cache_neg.repeat_interleave(m)
     v_neg_m = valid_neg.repeat_interleave(m, dim=0)
 
+    sc_prob = float(getattr(cfg.loss, "flung_self_cond_prob", 0.5))
+    if is_flung and getattr(adapter.model, "self_conditioning", False) and sc_prob > 0.0:
+        sc_rows = [
+            r for r in range(m)
+            if float(gamma_m[r].item()) < 0.999 and rng.random() < sc_prob
+        ]
+        if sc_rows:
+            with torch.no_grad():
+                idx_t = torch.tensor(sc_rows, device=device, dtype=torch.long)
+                sc_temp = float(cfg.rollout.eval_score_temp or cfg.rollout.score_temp)
+                sc_top_p = float(cfg.rollout.top_p)
+                sc_p = adapter.denoise_block(
+                    z=z_pos_m.index_select(0, idx_t),
+                    gamma_t=gamma_m.index_select(0, idx_t),
+                    cache=cache_pos.repeat_interleave(len(sc_rows)),
+                    key_valid=valid_pos.repeat_interleave(len(sc_rows), dim=0),
+                    block_position_ids=pos_ids_pos.index_select(0, idx_t),
+                    embedding_matrix=embedding_matrix,
+                    x_selfcond=sc_pos_m.index_select(0, idx_t),
+                    guidance_scale=cfg.loss.train_guidance_scale,
+                    active_adapter="old",
+                    compute_mean=False,
+                    return_hidden=False,
+                    t_ref=t_ref_m.index_select(0, idx_t),
+                )
+                sc_n = adapter.denoise_block(
+                    z=z_neg_m.index_select(0, idx_t),
+                    gamma_t=gamma_m.index_select(0, idx_t),
+                    cache=cache_neg.repeat_interleave(len(sc_rows)),
+                    key_valid=valid_neg.repeat_interleave(len(sc_rows), dim=0),
+                    block_position_ids=pos_ids_neg.index_select(0, idx_t),
+                    embedding_matrix=embedding_matrix,
+                    x_selfcond=sc_neg_m.index_select(0, idx_t),
+                    guidance_scale=cfg.loss.train_guidance_scale,
+                    active_adapter="old",
+                    compute_mean=False,
+                    return_hidden=False,
+                    t_ref=t_ref_m.index_select(0, idx_t),
+                )
+                sc_pos_m[idx_t] = adapter.expected_clean_state(
+                    sc_p.logits, temperature=sc_temp, top_p=sc_top_p
+                ).detach().to(dtype=sc_pos_m.dtype)
+                sc_neg_m[idx_t] = adapter.expected_clean_state(
+                    sc_n.logits, temperature=sc_temp, top_p=sc_top_p
+                ).detach().to(dtype=sc_neg_m.dtype)
+
+    need_mean = (cfg.loss.objective == "dual_dpo_rft") or (cfg.loss.l2_ref_coef > 0.0)
     pol_pos = adapter.denoise_block(
         z=z_pos_m,
         gamma_t=gamma_m,
@@ -523,10 +666,10 @@ def _compute_dpo_pair_loss(
         key_valid=v_pos_m,
         block_position_ids=pos_ids_pos,
         embedding_matrix=embedding_matrix,
-        x_selfcond=sc_m,
+        x_selfcond=sc_pos_m,
         guidance_scale=cfg.loss.train_guidance_scale,
         active_adapter="policy",
-        compute_mean=True,
+        compute_mean=need_mean,
         return_hidden=False,
         t_ref=t_ref_m,
     )
@@ -537,10 +680,10 @@ def _compute_dpo_pair_loss(
         key_valid=v_neg_m,
         block_position_ids=pos_ids_neg,
         embedding_matrix=embedding_matrix,
-        x_selfcond=sc_m,
+        x_selfcond=sc_neg_m,
         guidance_scale=cfg.loss.train_guidance_scale,
         active_adapter="policy",
-        compute_mean=True,
+        compute_mean=need_mean,
         return_hidden=False,
         t_ref=t_ref_m,
     )
@@ -555,10 +698,10 @@ def _compute_dpo_pair_loss(
             key_valid=v_pos_m,
             block_position_ids=pos_ids_pos,
             embedding_matrix=embedding_matrix,
-            x_selfcond=sc_m,
+            x_selfcond=sc_pos_m,
             guidance_scale=cfg.loss.train_guidance_scale,
             active_adapter=None,
-            compute_mean=True,
+            compute_mean=need_mean,
             return_hidden=False,
             t_ref=t_ref_m,
         )
@@ -569,10 +712,10 @@ def _compute_dpo_pair_loss(
             key_valid=v_neg_m,
             block_position_ids=pos_ids_neg,
             embedding_matrix=embedding_matrix,
-            x_selfcond=sc_m,
+            x_selfcond=sc_neg_m,
             guidance_scale=cfg.loss.train_guidance_scale,
             active_adapter=None,
-            compute_mean=True,
+            compute_mean=need_mean,
             return_hidden=False,
             t_ref=t_ref_m,
         )
@@ -642,17 +785,20 @@ def _compute_dpo_pair_loss(
 
     scale = float(pair_weight) / max(weight_norm, 1e-8)
     scaled_loss = total_loss * scale
-    with torch.no_grad():
-        dx = 0.5 * (
-            (pol_pos.cond_mean - ref_pos.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
-            + (pol_neg.cond_mean - ref_neg.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
-        )
+    dx_val = 0.0
+    if need_mean:
+        with torch.no_grad():
+            dx = 0.5 * (
+                (pol_pos.cond_mean - ref_pos.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
+                + (pol_neg.cond_mean - ref_neg.cond_mean).pow(2).sum(dim=-1).sqrt().mean()
+            )
+            dx_val = float(dx.item()) * scale
     metrics = {
         "loss_rl": float(loss_rl.item()) * scale,
         "loss_cat_kl": cat_kl_val * scale,
         "loss_l2_ref": l2_ref_val * scale,
         "loss_critic": 0.0,
-        "delta_x_norm": float(dx.item()) * scale,
+        "delta_x_norm": dx_val,
     }
     return scaled_loss, metrics
 

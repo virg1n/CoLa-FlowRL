@@ -238,3 +238,67 @@ def compute_diffusion_dpo_rft_loss(
         mean_margin = float(margin.mean().item())
         mean_acc = float((margin > 0).float().mean().item())
     return loss, mean_margin, mean_acc
+
+
+def compute_ce_awr_loss(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    advantage: torch.Tensor,
+    tau: float = 0.5,
+    clip_min: float = 0.05,
+    clip_max: float = 5.0,
+    token_mask: Optional[torch.Tensor] = None,
+    time_weight: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Advantage-Weighted Variational Cross-Entropy loss for discrete-output flow models (FLUNG)."""
+    b, length, vocab = logits.shape
+    ce_tok = F.cross_entropy(
+        logits.float().reshape(b * length, vocab),
+        target_ids.reshape(b * length),
+        reduction="none",
+    ).reshape(b, length)
+    adv = advantage.detach().float()
+    weights = torch.exp(adv / max(float(tau), 1e-4)).clamp(min=float(clip_min), max=float(clip_max))
+    w_adv = _broadcast_sample_scalar(weights, ce_tok)
+    w_t = _broadcast_sample_scalar(time_weight, ce_tok)
+    return _masked_mean(w_adv * ce_tok * w_t, token_mask)
+
+
+def compute_ce_grpo_loss(
+    logits_theta: torch.Tensor,
+    logits_old: torch.Tensor,
+    target_ids: torch.Tensor,
+    advantage: torch.Tensor,
+    clip_eps: float = 0.2,
+    clip_eps_high: float = 0.28,
+    token_mask: Optional[torch.Tensor] = None,
+    time_weight: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Signed Variational Flow GRPO/DAPO clipped surrogate on token log-likelihoods log p_theta(y|x_s)."""
+    b, length, vocab = logits_theta.shape
+    tgt = target_ids.reshape(b * length)
+    log_p_theta = -F.cross_entropy(
+        logits_theta.float().reshape(b * length, vocab),
+        tgt,
+        reduction="none",
+    ).reshape(b, length)
+    with torch.no_grad():
+        log_p_old = -F.cross_entropy(
+            logits_old.detach().float().reshape(b * length, vocab),
+            tgt,
+            reduction="none",
+        ).reshape(b, length)
+
+    log_ratio = (log_p_theta - log_p_old).clamp(-10.0, 10.0)
+    ratio = torch.exp(log_ratio)
+    adv = _broadcast_sample_scalar(advantage.detach().float().clamp(-1.0, 1.0), ratio)
+
+    surr1 = ratio * adv
+    surr2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps_high)) * adv
+    loss_tok = -torch.minimum(surr1, surr2)
+
+    w_t = _broadcast_sample_scalar(time_weight, loss_tok)
+    loss = _masked_mean(loss_tok * w_t, token_mask)
+    with torch.no_grad():
+        mean_abs_log_ratio = _masked_mean(log_ratio.abs(), token_mask)
+    return loss, mean_abs_log_ratio

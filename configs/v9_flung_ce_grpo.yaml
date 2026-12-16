@@ -1,0 +1,111 @@
+name: v9_flung_ce_grpo
+model:
+  path: black-forest-labs/flung-8b
+  family: flung
+  dtype: bfloat16
+  device: cuda
+  enable_thinking: false
+  add_bos: false
+  gradient_checkpointing: true
+  trust_remote_code: true
+
+lora:
+  r: 16
+  alpha: 32.0
+  dropout: 0.0
+  target_modules:
+    - qkv
+    - proj
+    - mlp.0
+    - mlp.2
+  stream_gated: true
+  ema_decay: 0.0
+  eval_ema_decay: 0.95
+
+rollout:
+  max_new_tokens: 1536
+  block_length: 128
+  steps: 32
+  sampler: ddim
+  time_schedule: linear
+  guidance_scale: 1.0
+  score_temp: 0.3
+  group_score_temps: [0.25, 0.35, 0.50, 0.65]
+  last_step_sampling: argmax
+  top_p: 0.9
+  stable_stop: 4
+  eval_steps: 64
+  eval_last_step_sampling: argmax
+  eval_score_temp: 0.3
+  eval_top_p: 0.9
+  cache_step_records: false
+
+branching:
+  enabled: false
+  group_size: 8
+  max_train_blocks_per_traj: 4
+  advantage_mode: centered
+  skip_zero_variance: true
+  dynamic_sampling: true
+  max_resample_rounds: 2
+
+loss:
+  objective: ce_grpo
+  clip_eps: 0.2
+  clip_eps_high: 0.28
+  flung_self_cond_prob: 0.5
+  cat_kl_coef: 0.04
+  adaptive_kl: true
+  target_kl: 0.08
+  kl_coef_min: 0.01
+  kl_coef_max: 2.0
+  kl_adapt_rate: 1.15
+  l2_ref_coef: 0.0
+  time_weight_mode: uniform
+  timestep_mode: forward
+  late_timestep_prob: 0.75
+  num_train_timesteps_per_block: 2
+  train_guidance_scale: 1.0
+  format_reward: 0.0
+
+critic:
+  enabled: false
+
+data:
+  dataset: math_dapo_mix
+  cache_dir: data
+  seed: 42
+
+train:
+  seed: 42
+  total_steps: 250
+  max_wall_time_hours: 8.0
+  prompts_per_step: 1
+  num_epochs: 1
+  lr: 2.0e-5
+  weight_decay: 0.01
+  warmup_steps: 10
+  lr_scheduler: cosine
+  max_grad_norm: 1.0
+  log_every_steps: 1
+
+eval:
+  run_initial_eval: true
+  initial_eval_mode: full
+  fast_eval_every_steps: 0
+  fast_eval_num_samples: 32
+  full_eval_every_hours: 2.0
+  full_eval_every_steps: 0
+  full_eval_num_samples: 128
+  eval_batch_size: 4
+  eval_seed: 1234
+  num_rollouts: 1
+  max_saved_sample_files: 3
+  num_logged_samples: 10
+
+storage:
+  output_dir: runs/v9_flung_ce_grpo
+  save_every_steps: 50
+  max_checkpoints_to_keep: 2
+  max_total_runs_gb: 9.0
+  runs_root_dir: runs

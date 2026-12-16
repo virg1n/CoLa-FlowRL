@@ -6,8 +6,8 @@ set -euo pipefail
 #   Cleanup:               Delete ALL cached Sigma HF weights to free space (runs/ checkpoints preserved)
 #   Prefetch:              Cache math_dapo_mix, amc23, gsm8k datasets + download black-forest-labs/flung-8b
 #   Stage 1 (4-GPU DDP):   Frozen FLUNG 8B baselines (MATH-500 s64 & s32, AMC23 k=8, GSM8K s64)
-#   Stage 2 (4-GPU DDP):   v9_flung_awr_adakl (Ours: AWR + AdaKL + EMA + Multi-Temp/Top-p + DAPO) + Evals
-#   Stage 3 (4-GPU DDP):   v9_flung_dual_dpo_adakl (Ours: Dual-Space DPO+RFT + AdaKL + EMA) + Evals
+#   Stage 2 (4-GPU DDP):   v9_flung_ce_grpo (Ours: Variational CE-GRPO + Stream-Gated LoRA + AdaKL + EMA + SDE self-cond + DAPO) + Evals
+#   Stage 3 (4-GPU DDP):   v9_flung_ce_dpo_adakl (Ours: Variational CE-DPO+RFT + Stream-Gated LoRA + AdaKL + EMA + SDE self-cond + DAPO) + Evals
 #   Stage 4 (4-GPU DDP):   v9_flung_bfl_ce_proxy (BFL Sec 5.4 Baseline: CE Energy-Proxy DPO+RFT) + Evals
 #
 # Usage:
@@ -345,7 +345,7 @@ if [[ -n "${SMOKE_MODE}" ]]; then
   HF_HUB_OFFLINE=1 "${SELECTED_PY}" -m torch.distributed.run \
     --standalone --nproc_per_node=4 --master_port 29909 \
     scripts/train.py \
-    --config configs/v9_flung_awr_adakl.yaml \
+    --config configs/v9_flung_ce_grpo.yaml \
     --model_path "${FLUNG_REPO}" \
     --output_dir "${RUNS_DIR}/v9_flung_smoke" \
     --override train.total_steps=2 \
@@ -364,13 +364,13 @@ if [[ -n "${SMOKE_MODE}" ]]; then
 fi
 
 # ------------------------------------------------------------------ Stage 1: Frozen FLUNG 8B Baselines
-run_flung_eval_suite 29901 "flung_base" "configs/v9_flung_awr_adakl.yaml" "${FLUNG_REPO}" ""
+run_flung_eval_suite 29901 "flung_base" "configs/v9_flung_ce_grpo.yaml" "${FLUNG_REPO}" ""
 
-# ------------------------------------------------------------------ Stage 2: FLUNG + Ours (Stream-Gated AWR + AdaKL + EMA + Multi-Temp/Top-p + DAPO)
-run_flung_train_stage 29902 "configs/v9_flung_awr_adakl.yaml" "v9_flung_awr_adakl" "v9_awr"
+# ------------------------------------------------------------------ Stage 2: FLUNG + Ours (Variational CE-GRPO + AdaKL + EMA + SDE self-cond + DAPO)
+run_flung_train_stage 29902 "configs/v9_flung_ce_grpo.yaml" "v9_flung_ce_grpo" "v9_ce_grpo"
 
-# ------------------------------------------------------------------ Stage 3: FLUNG + Ours Contrastive (Dual-Space DPO+RFT + AdaKL + EMA)
-run_flung_train_stage 29903 "configs/v9_flung_dual_dpo_adakl.yaml" "v9_flung_dual_dpo_adakl" "v9_dual_dpo"
+# ------------------------------------------------------------------ Stage 3: FLUNG + Ours Contrastive (Variational CE-DPO+RFT + AdaKL + EMA)
+run_flung_train_stage 29903 "configs/v9_flung_ce_dpo_adakl.yaml" "v9_flung_ce_dpo_adakl" "v9_ce_dpo"
 
 # ------------------------------------------------------------------ Stage 4: FLUNG + BFL Sec 5.4 Baseline (CE Energy-Proxy DPO+RFT)
 run_flung_train_stage 29904 "configs/v9_flung_bfl_ce_proxy.yaml" "v9_flung_bfl_ce_proxy" "v9_bfl_ce"

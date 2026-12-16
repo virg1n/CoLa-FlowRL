@@ -91,8 +91,11 @@ class BranchingConfig:
 
 @dataclass
 class LossConfig:
-    objective: str = "diffusion_nft"  # "diffusion_nft", "awr", "rft", "dpo_rft", or "dual_dpo_rft"
+    objective: str = "diffusion_nft"  # "diffusion_nft", "awr", "rft", "dpo_rft", "dual_dpo_rft", "ce_grpo", "ce_awr"
     beta: float = 1.0  # DiffusionNFT / DPO beta
+    clip_eps: float = 0.2  # lower PPO/GRPO clip epsilon for ce_grpo
+    clip_eps_high: float = 0.28  # upper DAPO clip-higher epsilon for ce_grpo
+    flung_self_cond_prob: float = 0.5  # probability of 1-step no-grad self-conditioning on FLUNG training steps
     rft_weight: float = 0.25
     dual_l2_weight: float = 2.0
     dual_ce_weight: float = 0.5

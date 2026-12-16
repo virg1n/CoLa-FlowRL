@@ -146,6 +146,14 @@ class FlungAdapter:
         dt = (1.0 - FLUNG_T_MIN) / max(int(steps), 1)
         return (noise_param.to(dtype=torch.float64) - dt).clamp(min=FLUNG_T_MIN)
 
+    def sde_backtrack_pair(self, t_val: float, t_next_val: float) -> Tuple[float, float]:
+        """Match generation_flung.sde_backtrack: map grid (t, t_next) -> (s, t_next)."""
+        if float(t_val) > FLUNG_EPS_MIN:
+            a = min(1.0, max(0.0, 1.0 - FLUNG_SDE_GAMMA * max(0.0, float(t_val) - float(t_next_val))))
+            s_val = 1.0 - a * (1.0 - float(t_val))
+            return float(s_val), float(t_next_val)
+        return float(t_val), float(t_next_val)
+
     def noise_to_log_snr(self, noise_param: torch.Tensor) -> torch.Tensor:
         t = noise_param.float().clamp(1e-4, 1.0 - 1e-4)
         return 2.0 * torch.log(t / (1.0 - t))
@@ -208,15 +216,20 @@ class FlungAdapter:
             else (active_adapter if active_adapter is not None else None)
         )
 
-        def _forward() -> torch.Tensor:
-            b, total_len = token_ids.shape
-            dev = token_ids.device
+        def _encode_unpadded(
+            t_ids: torch.Tensor,
+            p_ids: torch.Tensor,
+            kv_mask: torch.Tensor,
+            target_cache: SigmaKVCache,
+        ) -> torch.Tensor:
+            b_loc, total_len = t_ids.shape
+            dev = t_ids.device
             last_hidden = torch.empty(0, device=dev)
 
-            pos0 = int(position_ids[0, 0].item()) if total_len > 0 else 0
+            pos0 = int(p_ids[0, 0].item()) if total_len > 0 else 0
             c_start = 0
             while c_start < total_len:
-                if b == 1:
+                if b_loc == 1:
                     c_end = min(
                         total_len,
                         c_start + self.block_size - (pos0 + c_start) % self.block_size,
@@ -224,36 +237,87 @@ class FlungAdapter:
                 else:
                     c_end = min(total_len, c_start + self.block_size)
 
-                chunk_ids = token_ids[:, c_start:c_end]
-                chunk_pos = position_ids[:, c_start:c_end]
+                chunk_ids = t_ids[:, c_start:c_end]
+                chunk_pos = p_ids[:, c_start:c_end]
                 chunk_len = c_end - c_start
 
                 clean = self.model.clean_state_from_ids(chunk_ids).to(dtype=self.enc_dtype)
-                sigma = torch.zeros(b, chunk_len, device=dev, dtype=torch.float32)
+                sigma = torch.zeros(b_loc, chunk_len, device=dev, dtype=torch.float32)
                 hint = clean if self.model.self_conditioning else None
                 x_t = self.model._embed_inputs(clean, hint)
                 h = self.model.input_head(x_t)
                 c = self.model._time_cond(sigma, None)
-                pe = self.model.rope(b, chunk_len, chunk_pos, dev)
+                pe = self.model.rope(b_loc, chunk_len, chunk_pos, dev)
 
-                past_len = cache.seq_length()
+                past_len = target_cache.seq_length()
                 attn_mask = None
                 if past_len > 0:
-                    kv_m = key_valid[:, :past_len]
-                    active = torch.ones((b, chunk_len), dtype=torch.bool, device=dev)
+                    kv_m = kv_mask[:, :past_len]
+                    active = torch.ones((b_loc, chunk_len), dtype=torch.bool, device=dev)
                     attn_mask = torch.cat([kv_m, active], dim=-1)[:, None, None, :]
 
-                h_out, cur_kvs = self._run_blocks_decode(h, c, pe, attn_mask, cache)
+                h_out, cur_kvs = self._run_blocks_decode(h, c, pe, attn_mask, target_cache)
                 last_hidden = h_out
                 for layer_idx, (k_new, v_new) in enumerate(cur_kvs):
-                    if cache.keys[layer_idx] is None:
-                        cache.keys[layer_idx] = k_new
-                        cache.values[layer_idx] = v_new
+                    if target_cache.keys[layer_idx] is None:
+                        target_cache.keys[layer_idx] = k_new
+                        target_cache.values[layer_idx] = v_new
                     else:
-                        cache.keys[layer_idx] = torch.cat([cache.keys[layer_idx], k_new], dim=2)
-                        cache.values[layer_idx] = torch.cat([cache.values[layer_idx], v_new], dim=2)
+                        target_cache.keys[layer_idx] = torch.cat([target_cache.keys[layer_idx], k_new], dim=2)
+                        target_cache.values[layer_idx] = torch.cat([target_cache.values[layer_idx], v_new], dim=2)
                 c_start = c_end
             return last_hidden
+
+        def _forward() -> torch.Tensor:
+            b, total_len = token_ids.shape
+            dev = token_ids.device
+            if total_len == 0:
+                return torch.empty(0, device=dev)
+
+            past_len = cache.seq_length()
+            new_valid = key_valid[:, past_len : past_len + total_len]
+            has_left_pad = (b > 1) and (past_len == 0) and (not bool(new_valid.all().item()))
+            mixed_grid = (
+                (b > 1)
+                and (past_len == 0)
+                and (len({int(position_ids[r, 0].item()) % self.block_size for r in range(b)}) > 1)
+            )
+            if has_left_pad or mixed_grid:
+                # Prefill each prompt independently on its exact 128-token block grid with zero pad leakage,
+                # then scatter into a left-padded batched KV cache matching `key_valid`.
+                per_row_caches: List[SigmaKVCache] = []
+                row_lens: List[int] = []
+                last_h = torch.empty(0, device=dev)
+                for r in range(b):
+                    valid_idx = torch.nonzero(new_valid[r], as_tuple=False).squeeze(-1)
+                    n_r = int(valid_idx.numel())
+                    row_lens.append(n_r)
+                    rc = self.new_cache()
+                    if n_r > 0:
+                        r_ids = token_ids[r : r + 1, valid_idx]
+                        r_pos = position_ids[r : r + 1, valid_idx]
+                        r_kv = torch.ones((1, n_r), dtype=torch.bool, device=dev)
+                        last_h = _encode_unpadded(r_ids, r_pos, r_kv, rc)
+                    per_row_caches.append(rc)
+
+                for layer_idx in range(self.config.num_hidden_layers):
+                    ref_k = next((rc.keys[layer_idx] for rc in per_row_caches if rc.keys[layer_idx] is not None), None)
+                    if ref_k is None:
+                        continue
+                    _, n_heads, _, head_dim = ref_k.shape
+                    k_full = torch.zeros((b, n_heads, total_len, head_dim), dtype=ref_k.dtype, device=dev)
+                    v_full = torch.zeros((b, n_heads, total_len, head_dim), dtype=ref_k.dtype, device=dev)
+                    for r, rc in enumerate(per_row_caches):
+                        n_r = row_lens[r]
+                        if n_r > 0 and rc.keys[layer_idx] is not None:
+                            valid_idx = torch.nonzero(new_valid[r], as_tuple=False).squeeze(-1)
+                            k_full[r, :, valid_idx, :] = rc.keys[layer_idx][0]
+                            v_full[r, :, valid_idx, :] = rc.values[layer_idx][0]
+                    cache.keys[layer_idx] = k_full
+                    cache.values[layer_idx] = v_full
+                return last_h
+
+            return _encode_unpadded(token_ids, position_ids, key_valid, cache)
 
         with self.controller.use(adapter, stream_mode="clean"), self._autocast():
             if require_grad and not self.controller.stream_gated:
