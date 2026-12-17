@@ -229,6 +229,8 @@ def test_v9_flung_configs_end_to_end_mock(tmp_path: Path) -> None:
     ]
     eval_items = train_items[:2]
     for cfg_name in (
+        "v10_flung_traj_ce_awr.yaml",
+        "v10_flung_active_ce_dpo.yaml",
         "v9_flung_ce_grpo.yaml",
         "v9_flung_ce_dpo_adakl.yaml",
         "v9_flung_bfl_ce_proxy.yaml",
@@ -520,3 +522,62 @@ def test_ce_grpo_loss_signed_gradient_and_clipping() -> None:
     )
     loss_clip.backward()
     assert logits_far.grad is not None and logits_far.grad[0].abs().max().item() < 1e-6
+
+
+def test_v10_flung_trajectory_cap_active_window_and_launcher_lf() -> None:
+    import random
+    from cdlm_rl.config import BranchingConfig
+    from cdlm_rl.trainer import _sample_block_timesteps
+
+    adapter = _build_flung_adapter(stream_gated=True, grad_ckpt=False)
+    p_ids = torch.tensor([5, 6, 7, 8, 9], dtype=torch.long)
+
+    # 1. Verify cache_step_records=True stores t_ref and caps cached records at <= 12 per block.
+    rcfg = RolloutConfig(
+        max_new_tokens=16,
+        block_length=8,
+        steps=18,
+        score_temp=0.3,
+        last_step_sampling="argmax",
+        top_p=0.9,
+        stable_stop=0,  # force all 18 steps to trigger cap <= 12
+        eval_steps=18,
+        eval_top_p=0.9,
+        cache_step_records=True,
+    )
+    bcfg = BranchingConfig(enabled=False, group_size=2, skip_zero_variance=False)
+    samples, trajs, _ = generate_sequence_group(
+        adapter=adapter,
+        prompt_ids=p_ids,
+        ground_truth="4",
+        verifier_fn=lambda text, gt: (1.0 if "4" in text else 0.0, None, "4" in text, True),
+        rollout_cfg=rcfg,
+        branch_cfg=bcfg,
+        base_seed=17,
+    )
+    assert len(trajs) == 2 and len(samples) > 0
+    for blk in trajs[0].blocks:
+        assert 1 <= len(blk.step_records) <= 12
+        assert all(rec.t_ref is not None for rec in blk.step_records)
+
+    # 2. Verify flung_active_t_min=0.40 restricts forward sampling strictly to s >= 0.40.
+    cfg = load_config(ROOT / "configs" / "v10_flung_active_ce_dpo.yaml")
+    cfg.loss.num_train_timesteps_per_block = 6
+    gamma_grid = adapter.get_gamma_grid(steps=48, device=adapter.device)
+    rng = random.Random(123)
+    _, gamma_m, _, t_ref_m = _sample_block_timesteps(
+        sample=samples[0],
+        adapter=adapter,
+        cfg=cfg,
+        embedding_matrix=None,  # type: ignore[arg-type]
+        gamma_grid=gamma_grid,
+        rng=rng,
+    )
+    assert t_ref_m is not None
+    assert bool((gamma_m >= 0.40).all().item()), f"Expected all s >= 0.40, got {gamma_m}"
+
+    # 3. Verify launch_v10_flung_boost.sh uses LF-only line endings.
+    sh_path = ROOT / "scripts" / "launch_v10_flung_boost.sh"
+    raw = sh_path.read_bytes()
+    assert b"\r" not in raw, "launch_v10_flung_boost.sh must use LF (\\n) line endings only"
+    assert b"v10_flung_traj_ce_awr" in raw and b"v10_flung_active_ce_dpo" in raw

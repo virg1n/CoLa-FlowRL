@@ -33,6 +33,7 @@ class DenoiseStepRecord:
     gamma: float
     z: torch.Tensor  # [L, D] on CPU (bfloat16)
     x_selfcond: Optional[torch.Tensor]  # [L, D] on CPU (bfloat16) or None
+    t_ref: Optional[float] = None
 
 
 @dataclass
@@ -1038,6 +1039,7 @@ def _rollout_flung_from_cache(
                                 gamma=t_cur,
                                 z=x_cpu[r_idx],
                                 x_selfcond=sc_cpu[r_idx],
+                                t_ref=t_next_val,
                             )
                         )
 
@@ -1113,6 +1115,11 @@ def _rollout_flung_from_cache(
         valid_masks_cpu = valid_masks.detach().cpu()
 
         for r_idx, orig in enumerate(alive):
+            recs = step_records_per_row[r_idx]
+            if len(recs) > 12:
+                idxs = [int(round(j * (len(recs) - 1) / 11)) for j in range(12)]
+                uniq = list(dict.fromkeys(idxs))
+                recs = [recs[j] for j in uniq]
             per_seq_blocks[orig].append(
                 BlockRecord(
                     block_idx=block_idx,
@@ -1120,7 +1127,7 @@ def _rollout_flung_from_cache(
                     valid_mask=valid_masks_cpu[r_idx],
                     mid_entropy=mid_entropies[r_idx],
                     critic_q=critic_qs[r_idx],
-                    step_records=step_records_per_row[r_idx],
+                    step_records=recs,
                 )
             )
             valid_count = int(valid_masks_cpu[r_idx].sum().item())

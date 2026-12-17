@@ -166,10 +166,13 @@ def _sample_block_timesteps(
         z_list.append(rec.z.to(device=device, dtype=torch.float32))
         g_list.append(float(rec.gamma))
         if is_flung:
-            steps_c = int(adapter.native_nfe or cfg.rollout.steps)
-            t_ref_list.append(
-                float(adapter.next_noise_param(torch.tensor(float(rec.gamma)), steps_c).item())
-            )
+            if rec.t_ref is not None:
+                t_ref_list.append(float(rec.t_ref))
+            else:
+                steps_c = int(adapter.native_nfe or cfg.rollout.steps)
+                t_ref_list.append(
+                    float(adapter.next_noise_param(torch.tensor(float(rec.gamma)), steps_c).item())
+                )
         if rec.x_selfcond is not None:
             sc_list.append(rec.x_selfcond.to(device=device, dtype=torch.float32))
         else:
@@ -180,8 +183,16 @@ def _sample_block_timesteps(
         if is_flung:
             n_grid = max(1, int(gamma_grid.numel()) - 1)
             split = max(1, n_grid // 4)
+            active_t_min = float(getattr(cfg.loss, "flung_active_t_min", 0.0))
+            active_idxs = (
+                [i for i in range(n_grid) if float(gamma_grid[i].item()) >= active_t_min]
+                if active_t_min > 0.0
+                else []
+            )
             for _ in range(n_fwd):
-                if n_grid > 2 and rng.random() < late_prob:
+                if active_idxs:
+                    idx = rng.choice(active_idxs)
+                elif n_grid > 2 and rng.random() < late_prob:
                     idx = rng.randrange(split, n_grid)
                 elif n_grid > 2:
                     idx = rng.randrange(0, split)
@@ -273,9 +284,10 @@ def _compute_block_loss(
         steps_contract = int(adapter.native_nfe or cfg.rollout.steps)
         t_ref_m = adapter.next_noise_param(gamma_m, steps_contract)
 
-    # 1-step no-grad self-conditioning for FLUNG to match inference distribution (sample_block).
+    # 1-step no-grad self-conditioning for FLUNG when not using exact rollout trajectory step_records.
+    used_traj_sc = (cfg.loss.timestep_mode == "trajectory") and bool(sample.step_records)
     sc_prob = float(getattr(cfg.loss, "flung_self_cond_prob", 0.5))
-    if is_flung and getattr(adapter.model, "self_conditioning", False) and sc_prob > 0.0:
+    if (not used_traj_sc) and is_flung and getattr(adapter.model, "self_conditioning", False) and sc_prob > 0.0:
         sc_rows = [
             r for r in range(m)
             if float(gamma_m[r].item()) < 0.999 and rng.random() < sc_prob
@@ -563,9 +575,17 @@ def _compute_dpo_pair_loss(
     upper_idx = n_grid if is_flung else (n_grid + 1)
     split = max(1, n_grid // 4)
     late_prob = float(cfg.loss.late_timestep_prob)
+    active_t_min = float(getattr(cfg.loss, "flung_active_t_min", 0.0)) if is_flung else 0.0
+    active_idxs = (
+        [i for i in range(n_grid) if float(gamma_grid[i].item()) >= active_t_min]
+        if (is_flung and active_t_min > 0.0)
+        else []
+    )
     t_indices: List[int] = []
     for _ in range(m):
-        if n_grid <= 2 or rng.random() < late_prob:
+        if active_idxs:
+            idx = rng.choice(active_idxs)
+        elif n_grid <= 2 or rng.random() < late_prob:
             idx = rng.randrange(split, upper_idx) if n_grid > 2 else rng.randrange(0, upper_idx)
         else:
             idx = rng.randrange(0, split)
