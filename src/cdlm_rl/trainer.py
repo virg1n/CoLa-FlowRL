@@ -136,31 +136,39 @@ def _sample_block_timesteps(
 
     records = sample.step_records
     late_prob = float(cfg.loss.late_timestep_prob)
+    is_flung = getattr(adapter, "model_family", "sigma") == "flung"
+    active_t_min = float(getattr(cfg.loss, "flung_active_t_min", 0.0)) if is_flung else 0.0
+    active_t_max = float(getattr(cfg.loss, "flung_active_t_max", 1.0)) if is_flung else 1.0
+    has_band = is_flung and (active_t_min > 0.0 or active_t_max < 1.0)
     traj_recs: List[DenoiseStepRecord] = []
     if mode in ("trajectory", "hybrid") and records:
+        cand_records = (
+            [r for r in records if active_t_min <= float(r.gamma) <= active_t_max] or records
+            if has_band
+            else records
+        )
         n_traj = m_total if mode == "trajectory" else max(1, m_total // 2)
-        n_traj = min(n_traj, len(records))
-        split = max(1, len(records) // 4)
+        n_traj = min(n_traj, len(cand_records))
+        split = max(1, len(cand_records) // 4)
         early_idxs = list(range(0, split))
-        late_idxs = list(range(split, len(records))) or early_idxs
+        late_idxs = list(range(split, len(cand_records))) or early_idxs
         chosen: List[int] = []
         used: set[int] = set()
         for _ in range(n_traj):
             pool = late_idxs if (rng.random() < late_prob) else early_idxs
             avail = [idx for idx in pool if idx not in used] or [
-                idx for idx in range(len(records)) if idx not in used
+                idx for idx in range(len(cand_records)) if idx not in used
             ]
             pick = rng.choice(avail)
             used.add(pick)
             chosen.append(pick)
-        traj_recs = [records[idx] for idx in chosen]
+        traj_recs = [cand_records[idx] for idx in chosen]
 
     n_fwd = m_total - len(traj_recs)
     z_list: List[torch.Tensor] = []
     g_list: List[float] = []
     t_ref_list: List[float] = []
     sc_list: List[torch.Tensor] = []
-    is_flung = getattr(adapter, "model_family", "sigma") == "flung"
 
     for rec in traj_recs:
         z_list.append(rec.z.to(device=device, dtype=torch.float32))
@@ -183,10 +191,16 @@ def _sample_block_timesteps(
         if is_flung:
             n_grid = max(1, int(gamma_grid.numel()) - 1)
             split = max(1, n_grid // 4)
-            active_t_min = float(getattr(cfg.loss, "flung_active_t_min", 0.0))
             active_idxs = (
-                [i for i in range(n_grid) if float(gamma_grid[i].item()) >= active_t_min]
-                if active_t_min > 0.0
+                (
+                    [
+                        i
+                        for i in range(n_grid)
+                        if active_t_min <= float(gamma_grid[i].item()) <= active_t_max
+                    ]
+                    or list(range(n_grid))
+                )
+                if has_band
                 else []
             )
             for _ in range(n_fwd):
@@ -576,9 +590,18 @@ def _compute_dpo_pair_loss(
     split = max(1, n_grid // 4)
     late_prob = float(cfg.loss.late_timestep_prob)
     active_t_min = float(getattr(cfg.loss, "flung_active_t_min", 0.0)) if is_flung else 0.0
+    active_t_max = float(getattr(cfg.loss, "flung_active_t_max", 1.0)) if is_flung else 1.0
+    has_band = is_flung and (active_t_min > 0.0 or active_t_max < 1.0)
     active_idxs = (
-        [i for i in range(n_grid) if float(gamma_grid[i].item()) >= active_t_min]
-        if (is_flung and active_t_min > 0.0)
+        (
+            [
+                i
+                for i in range(n_grid)
+                if active_t_min <= float(gamma_grid[i].item()) <= active_t_max
+            ]
+            or list(range(n_grid))
+        )
+        if has_band
         else []
     )
     t_indices: List[int] = []

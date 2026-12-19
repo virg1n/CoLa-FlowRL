@@ -229,6 +229,7 @@ def test_v9_flung_configs_end_to_end_mock(tmp_path: Path) -> None:
     ]
     eval_items = train_items[:2]
     for cfg_name in (
+        "v11_flung_snr_ce_awr.yaml",
         "v10_flung_traj_ce_awr.yaml",
         "v10_flung_active_ce_dpo.yaml",
         "v9_flung_ce_grpo.yaml",
@@ -581,3 +582,30 @@ def test_v10_flung_trajectory_cap_active_window_and_launcher_lf() -> None:
     raw = sh_path.read_bytes()
     assert b"\r" not in raw, "launch_v10_flung_boost.sh must use LF (\\n) line endings only"
     assert b"v10_flung_traj_ce_awr" in raw and b"v10_flung_active_ce_dpo" in raw
+
+    # 4. Verify v11 active band [0.35, 0.82] filters trajectory records strictly inside the band.
+    cfg_v11 = load_config(ROOT / "configs" / "v11_flung_snr_ce_awr.yaml")
+    cfg_v11.loss.num_train_timesteps_per_block = 3
+    from cdlm_rl.rollout import DenoiseStepRecord
+    z_dummy = torch.zeros(8, adapter.config.embed_dim, dtype=torch.bfloat16)
+    samples[0].step_records = [
+        DenoiseStepRecord(step_idx=i, gamma=g, z=z_dummy, x_selfcond=z_dummy, t_ref=max(0.01, g - 0.02))
+        for i, g in enumerate([0.98, 0.90, 0.78, 0.62, 0.45, 0.25, 0.12])
+    ]
+    _, gamma_v11, _, t_ref_v11 = _sample_block_timesteps(
+        sample=samples[0],
+        adapter=adapter,
+        cfg=cfg_v11,
+        embedding_matrix=None,  # type: ignore[arg-type]
+        gamma_grid=gamma_grid,
+        rng=rng,
+    )
+    assert t_ref_v11 is not None
+    assert bool(((gamma_v11 >= 0.35) & (gamma_v11 <= 0.82)).all().item()), (
+        f"Expected all gamma in [0.35, 0.82], got {gamma_v11}"
+    )
+
+    sh_v11 = ROOT / "scripts" / "launch_v11_flung_snr.sh"
+    raw_v11 = sh_v11.read_bytes()
+    assert b"\r" not in raw_v11, "launch_v11_flung_snr.sh must use LF (\\n) line endings only"
+    assert b"v11_flung_snr_ce_awr" in raw_v11

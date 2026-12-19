@@ -97,6 +97,7 @@ class LossConfig:
     clip_eps_high: float = 0.28  # upper DAPO clip-higher epsilon for ce_grpo
     flung_self_cond_prob: float = 0.5  # probability of 1-step no-grad self-conditioning on FLUNG training steps
     flung_active_t_min: float = 0.0  # >0 restricts FLUNG forward/DPO sampling to gamma_grid >= flung_active_t_min
+    flung_active_t_max: float = 1.0  # <1.0 restricts FLUNG sampling to gamma <= flung_active_t_max (avoids pure-noise CE domination)
     rft_weight: float = 0.25
     dual_l2_weight: float = 2.0
     dual_ce_weight: float = 0.5
